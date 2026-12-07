@@ -6,8 +6,6 @@ paths:
   companies_csv: config/companies.csv
   field_concepts: config/field_concepts.yaml
   logs_dir: logs
-    
-  # add inside the existing "paths:" block:
   raw_html_dir: data/raw_html
   pdf_dir: data/pdf
   packets_dir: data/packets

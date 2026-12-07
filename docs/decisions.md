@@ -46,3 +46,19 @@
 - sec-sync --only TICKER...: still refreshes the registry and universe; tickers outside the universe are an
   error before any company is synced. The summary always counts over the whole universe in the database.
 - CLI exit codes: 0 all companies synced, 1 at least one company step failed, 2 config or universe error.
+- Dataset filing selection (simulator.download.select_filings): exact forms only. The newest
+  dataset.tenk_per_company "10-K" and tenq_per_company "10-Q" by report_date desc (NULLs last, then
+  filing_date, accession). 8-K: walk the 10 newest by filing_date and keep the first eightk_per_company whose
+  document index has a type starting "EX-99.1"; a failed index fetch/parse skips that 8-K and still counts.
+- Dataset download: keep the main document (type equals the form) plus exhibits whose base type
+  (EX-31.1 -> EX-31) is in dataset.exhibit_types, only .htm/.html/.txt/.pdf. Files go to
+  raw_html_dir/<accession>/<seq:03d>_<TYPE>_<filename> (missing sequence = 000), written atomically; a
+  non-empty file already on disk is never fetched again.
+- No main document: a filing with no supported document whose type equals its form is skipped whole (no
+  downloads, no catalog lines) and recorded as a failure "no main document". Any other per-filing error is
+  logged and recorded, and the run continues.
+- Catalog: raw_html_dir/catalog.jsonl, one line per document, sorted (ticker, accession, sequence), path
+  relative to raw_html_dir, failed filings left out. Without only it is rewritten whole each run.
+- Download only: unknown tickers raise UniverseError before any SEC request. With only, the existing
+  catalog is read first (a bad line raises before anything is written), those tickers' lines are replaced,
+  every other ticker's lines are kept, and the result is re-sorted.

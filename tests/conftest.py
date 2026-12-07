@@ -87,6 +87,9 @@ class RoutedGet:
     def add(self, url: str, fixture_name: str) -> None:
         self.routes[url] = (FIXTURES / fixture_name).read_bytes()
 
+    def add_bytes(self, url: str, body: bytes) -> None:
+        self.routes[url] = body
+
     def __call__(self, url: str, timeout: float) -> requests.Response:
         self.calls.append(url)
         response = requests.Response()
