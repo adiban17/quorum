@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from datetime import date
 
@@ -10,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from quorum.config import Settings
 from quorum.db.status import EntityStatus
-from quorum.reconcile.entity import clear_name_cache, find_filing, match_entity, normalise_name
+from quorum.reconcile.entity import STOP_WORDS, clear_name_cache, find_filing, match_entity, normalise_name
 from reconcile_support import add_company, add_filing
 
 APPLE = "0000320193"
@@ -49,9 +50,13 @@ def registry(db_session: Session) -> Session:
         ("MARRIOTT INTERNATIONAL INC /MD/", "marriott international"),
         ("NEWMONT Corp /DE/", "newmont"),
         ("Sirius XM Holdings Inc. /NEW/", "sirius xm"),
-        ("Example Mining Corp/nv", "example mining"),
-        ("NOVO NORDISK A/S", "novo nordisk a s"),  # one letter after the slash: not a tag
-        ("Smith/Johnson Partners", "smith johnson partners"),  # a longer word after the slash is kept
+        ("BANK OF NEW YORK MELLON CORP /NY/", "bank of new york mellon"),
+        ("PPL Corp /PA/", "ppl"),
+        ("Example Mining Corp/nv/", "example mining"),
+        ("Example Mining Corp/nv", "example mining nv"),  # no closing slash: not a tag
+        ("NOVO NORDISK A/S", "novo nordisk a s"),  # one letter between slashes: not a tag
+        ("Alpha /ABCDEFG/ Beta", "alpha abcdefg beta"),  # seven letters: not a tag
+        ("Smith/Johnson Partners", "smith johnson partners"),
         ("", ""),
         (None, ""),
     ],
@@ -62,6 +67,41 @@ def test_normalise_name(raw: str | None, expected: str) -> None:
 
 def test_sec_state_tag_does_not_change_the_match() -> None:
     assert normalise_name("OCCIDENTAL PETROLEUM CORP /DE/") == normalise_name("Occidental Petroleum Corporation")
+
+
+def _normalise_without_tag_step(name: str) -> str:
+    """normalise_name as it was before SEC tags were stripped."""
+    words = re.sub(r"[\W_]+", " ", name.casefold()).split()
+    return " ".join(w for w in words if w not in STOP_WORDS)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Apple Inc.",
+        "The Coca-Cola Company",
+        "JPMorgan Chase & Co.",
+        "NIKE, Inc.",
+        "NOVO NORDISK A/S",
+        "Smith/Johnson Partners",
+        "Example Mining Corp/nv",
+        "  Berkshire   Hathaway   Inc ",
+        "Exxon_Mobil Corporation",
+    ],
+)
+def test_names_without_tags_normalise_as_before(name: str) -> None:
+    assert normalise_name(name) == _normalise_without_tag_step(name)
+
+
+def test_tagged_registry_name_is_matched(db_session: Session, sec_settings: Settings) -> None:
+    add_company(db_session, "0000797468", "OCCIDENTAL PETROLEUM CORP /DE/")
+    add_company(db_session, "0001101239", "SIRIUS XM HOLDINGS INC. /NEW/")
+
+    oxy = match_entity(db_session, "Occidental Petroleum Corporation", sec_settings)
+    siri = match_entity(db_session, "Sirius XM Holdings Inc.", sec_settings)
+
+    assert oxy[0] == "0000797468" and oxy[1] >= 92 and oxy[2] == EntityStatus.MATCHED
+    assert siri[0] == "0001101239" and siri[2] == EntityStatus.MATCHED
 
 
 def test_exact_name_is_matched(registry: Session, sec_settings: Settings) -> None:

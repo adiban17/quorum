@@ -216,16 +216,15 @@
   report_date_tolerance_days 3, money_rel_tol 0.005, eps_abs_tol 0.01, verified_min_matches 5,
   doc_conf_review 0.6, annual_min_days 330, annual_max_days 380. Paths: settings.paths.sector_map
   (config/sector_map.csv) and settings.paths.analysts_csv (config/analysts.csv).
-- Entity match (quorum.reconcile.entity): normalise_name first replaces SEC state/qualifier tags with a space
-  (/DE/, /MD/, /NEW/, /NV: regex /[a-z]{2,4}/?(?![a-z]), case-insensitive, anywhere in the name; the lookahead
-  keeps a longer word after a slash, and A/S is not a tag), then casefolds, turns punctuation into spaces, drops
-  inc incorporated corp corporation co company ltd plc holdings group the, and collapses spaces. match_entity runs
+- Entity match (quorum.reconcile.entity): normalise_name casefolds, turns punctuation into spaces, drops inc
+  incorporated corp corporation co company ltd plc holdings group the, and collapses spaces. match_entity runs
   rapidfuzz extractOne with fuzz.token_sort_ratio over every companies row (the whole registry), ordered
   in_universe desc then cik so a tie picks a universe company. >= match_threshold MATCHED, >= review_threshold
   NEEDS_REVIEW, else UNMATCHED with cik None; an empty name or registry is (None, 0.0, UNMATCHED). The
   normalised names are cached per process, keyed by (engine URL, company count, max(updated_at)), so a
   sec-sync or another database rebuilds it. reconciliations.match_score stores score / 100 (0-1, 3 decimals),
   the scale the demo seed uses.
+- SEC name tags: before the other steps, normalise_name replaces tags between slashes (/[a-z]{2,6}/, case-insensitive: /DE/, /NY/, /MD/, /PA/, /NEW/) with a space, so registry names such as "OCCIDENTAL PETROLEUM CORP /DE/" match at 100.
 - find_filing: sec_filings row of the matched cik with exactly the document's form (doc_type, never the
   extracted form_type) and a report_date within report_date_tolerance_days of period_end; nearest first, then
   newest filing_date, then accession.

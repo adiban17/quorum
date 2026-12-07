@@ -21,13 +21,12 @@ STOP_WORDS = frozenset(
     {"inc", "incorporated", "corp", "corporation", "co", "company", "ltd", "plc", "holdings", "group", "the"}
 )
 _PUNCT = re.compile(r"[\W_]+")
-# SEC state/qualifier tags such as /DE/, /MD/, /NEW/, /NV: a slash, 2-4 letters, an optional slash. The lookahead
-# stops it from cutting into a longer word after a slash ("Smith/Johnson" keeps "Johnson").
-_SEC_TAG = re.compile(r"/[a-z]{2,4}/?(?![a-z])", re.IGNORECASE)
+# SEC registry tags written between slashes, such as /DE/, /NY/, /MD/, /PA/, /NEW/: a slash, 2-6 letters, a slash.
+_SEC_TAG = re.compile(r"/[a-z]{2,6}/", re.IGNORECASE)
 
 
 def normalise_name(name: str | None) -> str:
-    """Strip SEC state tags (/DE/, /NEW/...), casefold, turn punctuation into spaces, drop corporate stop
+    """Strip SEC tags between slashes (/DE/, /NEW/...), casefold, turn punctuation into spaces, drop corporate stop
     words and collapse spaces."""
     if not name:
         return ""
