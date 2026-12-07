@@ -256,3 +256,86 @@
   AUTO_CLEARED with no reviewer. analysts.csv capacity is read but not enforced.
 - Re-routing deletes the document's undecided assignments before counting load, then adds a new one even when
   a decided assignment exists; decided assignments are never touched. Flush only.
+- Phase order: Phase 5 Part B (statement-page finder, classify/page_classifier.py) is built together with Phase 6
+  (extraction) while Phase 5 Part A (document classifier) waits for Phase 4 (splitter). Extraction is 10-K only.
+- Statement-page labels: data/labels/statement_pages.csv (ticker, accession, statement, pages) holds hand labels
+  for all 20 test-split 10-Ks (10 test companies x 2; not 40, since only 20 exist). pages are 1-based within the
+  10-K main document ("45", "45;46" or "45-47"; empty = not in the document); statement is income / balance /
+  cash_flow (or the enum value). Patterns and synonyms are tuned on train 10-Ks only, from
+  reports/extract_eval_train.json; never on the labelled test set.
+- find_statement_pages(pdf, first_page, last_page): pages are 1-based in the PDF given. A title counts only in the
+  top 10 non-empty lines, on a line of <= 80 characters (whitespace collapsed) that does not end with a period.
+  Titles: income CONSOLIDATED STATEMENTS? OF (OPERATIONS|INCOME|EARNINGS), never on a line containing
+  COMPREHENSIVE; balance CONSOLIDATED BALANCE SHEETS? or STATEMENTS? OF FINANCIAL (POSITION|CONDITION); cash flow
+  CONSOLIDATED STATEMENTS? OF CASH FLOWS?. A main page needs its title and digit share (digits / non-space chars)
+  > 0.25; score = 0.5 + 0.2 + 0.3 for the anchor (net income/earnings, total assets, operating activities)
+  - 0.6 when the top lines say "Notes to" / "Index to" or the page is a table of contents (a contents heading plus
+  >= 5 Item/Part or dot-leader lines; the "Table of Contents" link on every SEC page alone is not one). Minimum
+  0.6. Best score wins, ties go to the earlier page (so in a combined parent/subsidiary filing the parent wins).
+- Continuation: up to 2 following pages are kept while each has no other statement title in its title lines (a
+  "(continued)" title of the same statement is fine), digit share > 0.25, the statement's anchor or >= 5 numeric
+  lines in its first 15 lines, and is not another statement's main page. One statement_pages row per page.
+- EX-13: when no statement is found and the 10-K mentions Exhibit 13 with "incorporated by reference" or "annual
+  report to shareholders", a WARNING is logged and no pages are returned; EX-13 statements are not handled in v1.
+- Tables (extract/tables.py): page.find_tables() first; a table is usable with >= 3 rows that have a label and a
+  number, and is rejected when a cell holds two numbers or numbers from several printed lines. Otherwise words
+  within 3pt of each other vertically form lines; trailing numeric tokens ("$", "(" and ")" merged in) are the
+  cells, clustered into columns by right edge (12pt). A line whose only numbers are years is a header and gets no
+  cells. Header years (19xx/20xx above the first data row) go to the nearest column centre (<= 60pt); the header
+  line closest to the data wins.
+- Row labels: config/field_concepts.yaml row_labels.<field>.labels, a priority-ordered list of lower-case labels;
+  an entry ending in "*" is a prefix ("net income attributable to *"). fields.<field>.synonyms (read by the demo
+  seed) and the XBRL concept lists stay untouched. Exact/prefix entries first, then rapidfuzz.fuzz.ratio >= 90
+  against plain entries; ties by entry order, then reading order. Rows containing noncontrolling / non-controlling
+  are skipped. EPS: a bare "Diluted" row counts only after a line containing "per share", and its value must have
+  two decimals (this skips the diluted share count). Revenue lists no bank components, so a bank without one
+  total revenue line gives NOT_EXTRACTED.
+- Column choice: the column headed with period_end's year; if years are printed but none is that year (or there
+  is no period_end), the newest year's column at 0.75; only with no header years at all, the first numeric column
+  at 0.75. A continuation page without its own header inherits the previous statement page's years.
+- Units: "in thousands/millions/billions" or "<unit> of (U.S.) dollars" on the page, else the previous page. If
+  neither has one, the multiplier stays 1, the field's confidence is capped at 0.75 and a WARNING with packet
+  context is logged. Per-share values are never multiplied (and are not capped). value = printed number x
+  multiplier (full units, as XBRL); raw_text is the printed cell with $ and spaces removed, e.g. "(1,234)".
+- normalize.parse_number: parentheses or a leading minus mean negative; $, commas, spaces and footnote markers
+  ((a) single letters, *, daggers) are ignored; a digit in parentheses is a negative number, not a footnote; lone
+  dashes, n/a, NM and anything unparseable give None.
+- bbox: page.search_for(raw_text), then the bare digits, keeping the hit whose centre lies on the label's line and
+  whose right edge is nearest the chosen column; else the cell's own rectangle. [x0, y0, x1, y1] in PDF points,
+  2 decimals, the format pdf_view.draw_box draws.
+- Confidence: 0.95 exact/prefix label in the period-year column; 0.75 fuzzy label, fallback column or (money
+  fields) no units; 0.70 an LLM answer that passed the verbatim check; None when not found. Cover fields found by
+  their regex get 0.95.
+- Cover (first 2 pages of the range): form_type FORM\s+10-K\b (10-KT does not match) stored as "10-K";
+  period_end "for the (fiscal) year ended <Month D, YYYY>" stored as ISO in raw_text; company_name the nearest
+  non-empty line above "Exact name of registrant".
+- LLM (extract/llm.py): only when LLM_PROVIDER is not none and only for the six numeric fields still missing, on
+  their statement's pages, first verified answer wins. The reply needs row_label_quote, raw_value and
+  column_header strings; it is kept only if the label and value appear word for word (whitespace collapsed) in
+  the page text and the value parses. A local JsonLlm protocol mirrors Phase 4's LlmProvider (complete_json);
+  provider_for returns None for every value until Phase 8 switches to quorum.llm.provider.get_provider.
+- extract_document (extract/stage.py): reads packet.path over the document's start_page..end_page, deletes the
+  document's statement_pages and its rules/llm extractions, then writes statement pages and one extraction row
+  per field (9). Fields with a method=human row get no new row, so the correction stays the newest. Fields not
+  found are stored with value/raw_text/page_no/confidence NULL (method rules). page_no is stored 1-based within
+  the document (packet page - start_page + 1), matching documents.path and the Verification page. Non-10-K
+  documents return None after their old rows are removed. Flush only; Phase 8 wires it into the orchestrator.
+- Evals: the 10-Ks are the true documents cut from the FULL packets by the manifest, each accession once (its
+  first FULL packet by packet_id). eval-statement-pages is test-only and writes reports/statement_pages_eval.json
+  (first-page and exact page-set accuracy per statement). Before scoring, the manifest range length must equal
+  the page count of the rendered 10-K PDF (rendered.jsonl main row, pdf_dir/<pdf_path>); a mismatch, a missing
+  rendered row/file or a label for a non-test accession is an error for that document (exit 1).
+- eval-extract --split train|test (default train): train covers every train-split 10-K with XBRL as ground truth
+  and writes reports/extract_eval_train.json, the only report used for tuning; test writes reports/extract_eval.json
+  and is meant to be run once. SEC values and match decisions reuse facts_check.sec_value / compare. Each
+  MISMATCH or NOT_EXTRACTED is labelled page_finder (statement not found, found pages miss the labelled ones, or
+  the SEC value is not printed on the found pages) or row_matching, with up to 5 places where the SEC value is
+  printed (document page, row label, printed text), statement pages first.
+- Report paths: reports/ is settings.project_root / "reports" (as Phase 4's split eval does); labels are
+  settings.paths.data_dir / "labels" / "statement_pages.csv"; no config.py change.
+- export-excel writes reports/extractions.xlsx (or --out): one row per 10-K document with email subject, packet id,
+  attachment, document id, company (matched registry name when reconciled, else the extracted name), form, period,
+  the six newest values and the Phase 7 filing_status.
+- CLI: extract-doc, eval-statement-pages, eval-extract and export-excel live in quorum/cli_extract.py (logger
+  "quorum.cli") and are registered by cli.build_parser, so cli.py merges cleanly with Phase 4. extract-doc --pdf
+  PATH --pages A-B needs no database; eval-extract and export-excel exit 2 when the database file is missing.

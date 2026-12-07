@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import Engine, distinct, func, select
 from sqlalchemy.orm import Session
 
+from quorum.cli_extract import add_extraction_commands
 from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
@@ -405,6 +406,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     stats = commands.add_parser("dataset-stats", help="Packet statistics and manifest validation.")
     stats.set_defaults(handler=_cmd_dataset_stats)
+
+    add_extraction_commands(commands)
     return parser
 
 
