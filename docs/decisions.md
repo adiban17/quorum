@@ -12,3 +12,17 @@
   (get_bytes). get_bytes keeps the raw response bytes. get_text decodes with the Content-Type charset, else
   utf-8 with errors="replace", and caches the decoded text as utf-8. 'archive' never expires; failed
   responses are never cached.
+- SEC write functions (load_registry, mark_universe, sync_submissions) take a Session, flush and never
+  commit; the caller's get_session() commits or rolls back the whole sync as one unit.
+- Bulk upserts go through quorum.db.repo.upsert_rows: SQLite INSERT ... ON CONFLICT DO UPDATE in chunks of
+  500 rows, so the ~10,000-company registry stays under SQLite's bound-variable limit.
+- Registry: companies.ticker holds the first ticker listed per CIK; load_registry also returns a ticker -> cik
+  map of every ticker in company_tickers.json. Re-loading updates ticker/name only (never sic, sector,
+  in_universe).
+- Universe: mark_universe resolves config/companies.csv tickers through the full ticker map (banks may list a
+  preferred share such as BAC-PB first), validates everything before writing, then resets in_universe/sector
+  on all companies and marks the CSV ones, setting companies.ticker to the CSV ticker. The CSV path is
+  settings.paths.companies_csv.
+- Submissions overflow: if filings.recent has fewer than 2 10-Ks or fewer than 2 10-Qs (exact forms,
+  counted before the keep_forms filter), fetch filings.files pages in order until both counts reach 3 or the
+  pages run out. Empty reportDate / sic / sicDescription / fiscalYearEnd become NULL.

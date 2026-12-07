@@ -3,6 +3,7 @@ paths:
   data_dir: data
   db_path: data/quorum.db
   sec_cache_dir: data/sec_cache
+  companies_csv: config/companies.csv
 
 sec:
   max_requests_per_second: 5      # SEC limit is 10; we stay well under

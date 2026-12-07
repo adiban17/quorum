@@ -1,0 +1,27 @@
+{
+  "cik": "999001",
+  "name": "XYZ Bank Corp",
+  "sic": "6021",
+  "sicDescription": "National Commercial Banks",
+  "fiscalYearEnd": "1231",
+  "filings": {
+    "recent": {
+      "accessionNumber": [
+        "0000999001-24-000500",
+        "0000999001-24-000499",
+        "0000999001-24-000400",
+        "0000999001-24-000398",
+        "0000999001-24-000300"
+      ],
+      "form": ["424B2", "FWP", "10-Q", "424B2", "8-K"],
+      "filingDate": ["2024-12-01", "2024-11-30", "2024-11-01", "2024-10-31", "2024-10-15"],
+      "reportDate": ["", "", "2024-09-30", "", "2024-10-15"],
+      "primaryDocument": ["p500.htm", "fwp499.htm", "q3-2024.htm", "p398.htm", "8k-300.htm"]
+    },
+    "files": [
+      {"name": "CIK0000999001-submissions-001.json", "filingCount": 4, "filingFrom": "2024-01-01", "filingTo": "2024-10-14"},
+      {"name": "CIK0000999001-submissions-002.json", "filingCount": 4, "filingFrom": "2022-01-01", "filingTo": "2023-12-31"},
+      {"name": "CIK0000999001-submissions-003.json", "filingCount": 1, "filingFrom": "2010-01-01", "filingTo": "2021-12-31"}
+    ]
+  }
+}

@@ -6,9 +6,15 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import requests
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
 
 from quorum.config import Settings, get_settings
-from quorum.db.session import get_engine
+from quorum.db.session import get_engine, get_session, init_db, make_engine
+from quorum.sec.client import RateLimiter, SecClient
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 ENV_KEYS = (
     "SEC_USER_AGENT",
@@ -47,6 +53,57 @@ def sec_settings(tmp_path: Path) -> Settings:
             "timeout_seconds": 30,
             "retries": 3,
             "cache_ttl_hours": {"registry": 168, "submissions": 24, "facts": 24},
-            "keep_forms": ["10-K", "10-Q", "8-K"],
+            "keep_forms": ["10-K", "10-K/A", "10-Q", "10-Q/A", "8-K"],
         },
     )
+
+
+@pytest.fixture
+def db_engine(tmp_path: Path) -> Iterator[Engine]:
+    engine = make_engine(tmp_path / "db" / "quorum.db")
+    init_db(engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def db_session(db_engine: Engine) -> Iterator[Session]:
+    with get_session(db_engine) as session:
+        yield session
+
+
+class RoutedGet:
+    """Stands in for requests.Session.get: serves fixture files by URL, 404 for anything else."""
+
+    def __init__(self) -> None:
+        self.routes: dict[str, bytes] = {}
+        self.calls: list[str] = []
+
+    def add(self, url: str, fixture_name: str) -> None:
+        self.routes[url] = (FIXTURES / fixture_name).read_bytes()
+
+    def __call__(self, url: str, timeout: float) -> requests.Response:
+        self.calls.append(url)
+        response = requests.Response()
+        body = self.routes.get(url)
+        response.status_code = 200 if body is not None else 404
+        response._content = body or b""
+        response.url = url
+        return response
+
+
+@pytest.fixture
+def routed_get() -> RoutedGet:
+    return RoutedGet()
+
+
+@pytest.fixture
+def sec_client(sec_settings: Settings, routed_get: RoutedGet, monkeypatch: pytest.MonkeyPatch) -> SecClient:
+    """A real SecClient (cache, retries) whose network layer is routed_get; never sleeps."""
+    client = SecClient(
+        settings=sec_settings,
+        rate_limiter=RateLimiter(1000, sleep=lambda _s: None),
+        sleep=lambda _s: None,
+    )
+    monkeypatch.setattr(client.session, "get", routed_get)
+    return client
