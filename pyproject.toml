@@ -20,3 +20,6 @@ src = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "browser: needs Playwright's Chromium; skipped when it is not installed",
+]

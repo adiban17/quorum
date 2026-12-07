@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import cache
 from pathlib import Path
 
+import pymupdf
 import pytest
 import requests
 from sqlalchemy import Engine
@@ -28,6 +30,101 @@ ENV_KEYS = (
     "LLM_PROVIDER",
     "LLM_API_KEY",
 )
+
+
+BROWSER_SKIP_REASON = "Playwright Chromium not available (run: playwright install chromium)"
+
+
+@cache
+def chromium_available() -> bool:
+    """True if Playwright is importable and its Chromium build is installed."""
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False
+    try:
+        with sync_playwright() as playwright:
+            return Path(playwright.chromium.executable_path).exists()
+    except PlaywrightError:
+        return False
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    browser_items = [item for item in items if "browser" in item.keywords]
+    if browser_items and not chromium_available():
+        for item in browser_items:
+            item.add_marker(pytest.mark.skip(reason=BROWSER_SKIP_REASON))
+
+
+def make_pdf(path: Path, pages: int, label: str = "page") -> Path:
+    """Write a small PDF with `pages` pages, each carrying "<label> <n>"."""
+    doc = pymupdf.open()
+    for number in range(1, pages + 1):
+        doc.new_page(width=200, height=200).insert_text((20, 40), f"{label} {number}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+DEFAULT_SECTORS = {"Banks": ["BKA", "BKB", "BKC"], "Tech": ["TCA", "TCB", "TCC"]}
+
+
+def write_rendered_dataset(settings: Settings, sectors: dict[str, list[str]] | None = None) -> list[dict]:
+    """Write tiny PDFs and a rendered.jsonl for every company: a 10-K (2-page main, EX-21, EX-31.1),
+    a 10-Q (main) and an 8-K (main, EX-99.1), all status ok. Returns the rows."""
+    from quorum.simulator.files import doc_sort_key, write_jsonl
+    from quorum.simulator.render import rendered_path
+
+    filings = [
+        ("10-K", 1, [("10-K", 1, 2), ("EX-21", 2, 1), ("EX-31.1", 3, 1)]),
+        ("10-Q", 2, [("10-Q", 1, 1)]),
+        ("8-K", 3, [("8-K", 1, 1), ("EX-99.1", 2, 1)]),
+    ]
+    rows = []
+    cik_number = 0
+    for sector, tickers in (sectors or DEFAULT_SECTORS).items():
+        for ticker in tickers:
+            cik_number += 1
+            cik = f"{cik_number:010d}"
+            for form, n, docs in filings:
+                accession = f"{cik}-24-{n:06d}"
+                for raw_type, seq, pages in docs:
+                    relative = f"{accession}/{seq:03d}_{raw_type}.pdf"
+                    make_pdf(settings.paths.pdf_dir / relative, pages, f"{ticker} {raw_type}")
+                    is_main = raw_type == form
+                    rows.append(
+                        {
+                            "cik": cik,
+                            "ticker": ticker,
+                            "sector": sector,
+                            "accession": accession,
+                            "form": form,
+                            "report_date": "2024-06-30",
+                            "sequence": seq,
+                            "doc_type": form if is_main else raw_type.split(".")[0],
+                            "raw_type": raw_type,
+                            "filename": f"{raw_type.lower()}.htm",
+                            "path": f"{accession}/{seq:03d}_{raw_type}_{raw_type.lower()}.htm",
+                            "is_main": is_main,
+                            "pdf_path": relative,
+                            "page_count": pages,
+                            "status": "ok",
+                            "error": None,
+                        }
+                    )
+    write_jsonl(rendered_path(settings), rows, sort_key=doc_sort_key)
+    return rows
+
+
+@pytest.fixture
+def dataset_settings(sec_settings: Settings) -> Settings:
+    """sec_settings with a small dataset: 1 test company per sector, 4 bundles, 3 singles."""
+    dataset = sec_settings.dataset.model_copy(
+        update={"test_companies_per_sector": 1, "bundle_packets": 4, "single_packets": 3}
+    )
+    return sec_settings.model_copy(update={"dataset": dataset})
 
 
 @pytest.fixture(autouse=True)
@@ -86,6 +183,9 @@ class RoutedGet:
 
     def add(self, url: str, fixture_name: str) -> None:
         self.routes[url] = (FIXTURES / fixture_name).read_bytes()
+
+    def add_bytes(self, url: str, body: bytes) -> None:
+        self.routes[url] = body
 
     def __call__(self, url: str, timeout: float) -> requests.Response:
         self.calls.append(url)

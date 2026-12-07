@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, SecretStr, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,10 @@ class PathsSettings(BaseModel):
     companies_csv: Path = Path("config/companies.csv")
     field_concepts: Path = Path("config/field_concepts.yaml")
     logs_dir: Path = Path("logs")
+    raw_html_dir: Path = Path("data/raw_html")
+    pdf_dir: Path = Path("data/pdf")
+    packets_dir: Path = Path("data/packets")
+    eml_outbox_dir: Path = Path("data/eml_outbox")
 
     def resolved_against(self, root: Path) -> PathsSettings:
         """Return a copy with every relative path made absolute under root."""
@@ -53,6 +57,42 @@ class SecSettings(BaseModel):
     keep_forms: list[str]
 
 
+DEFAULT_EXHIBIT_TYPES = ["EX-4", "EX-10", "EX-19", "EX-21", "EX-23", "EX-31", "EX-32", "EX-97", "EX-99"]
+
+
+class DatasetSettings(BaseModel):
+    seed: int = 42
+    tenk_per_company: int = Field(2, ge=0)
+    tenq_per_company: int = Field(2, ge=0)
+    eightk_per_company: int = Field(1, ge=0)
+    exhibit_types: list[str] = Field(default_factory=lambda: list(DEFAULT_EXHIBIT_TYPES))
+    max_exhibit_pages: int = Field(40, ge=1)
+    test_companies_per_sector: int = Field(2, ge=0)
+    bundle_packets: int = Field(40, ge=0)
+    single_packets: int = Field(25, ge=0)
+    max_packet_mb: float = Field(20, gt=0)
+
+    @field_validator("exhibit_types")
+    @classmethod
+    def _normalise_exhibit_types(cls, value: list[str]) -> list[str]:
+        types = [t.strip().upper() for t in value]
+        if any(not t for t in types):
+            raise ValueError("exhibit_types must not contain empty entries")
+        return types
+
+
+class MailNoise(BaseModel):
+    png: float = Field(0.2, ge=0, le=1)
+    txt: float = Field(0.2, ge=0, le=1)
+    zip: float = Field(0.2, ge=0, le=1)
+
+
+class MailSettings(BaseModel):
+    batch_size: int = Field(10, ge=1)
+    pause_seconds: float = Field(2, ge=0)
+    noise: MailNoise = Field(default_factory=MailNoise)
+
+
 class Settings(BaseSettings):
     """Secrets come from .env (or the environment); structure comes from settings.yaml."""
 
@@ -74,6 +114,8 @@ class Settings(BaseSettings):
     project_root: Path
     paths: PathsSettings
     sec: SecSettings
+    dataset: DatasetSettings = Field(default_factory=DatasetSettings)
+    mail: MailSettings = Field(default_factory=MailSettings)
 
     @field_validator("sec_user_agent")
     @classmethod

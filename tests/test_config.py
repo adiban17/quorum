@@ -141,6 +141,46 @@ def test_repo_settings_yaml_parses(tmp_path: Path) -> None:
 
     assert s.paths.db_path.name == "quorum.db"
     assert "10-K" in s.sec.keep_forms
+    assert s.paths.raw_html_dir == tmp_path.resolve() / "data" / "raw_html"
+    assert s.paths.eml_outbox_dir.name == "eml_outbox"
+    assert s.dataset.tenk_per_company == 2
+    assert "EX-31" in s.dataset.exhibit_types
+    assert s.mail.noise.png == 0.2
+
+
+def test_dataset_and_mail_default_when_absent(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path)
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    assert s.paths.pdf_dir == tmp_path.resolve() / "data" / "pdf"
+    assert s.dataset.eightk_per_company == 1
+    assert s.dataset.exhibit_types[0] == "EX-4"
+    assert s.mail.batch_size == 10
+
+
+def test_exhibit_types_are_normalised(tmp_path: Path) -> None:
+    yaml_text = YAML_TEXT + "dataset:\n  exhibit_types: [' ex-31 ', EX-99]\n"
+    env_file, yaml_file = _write(tmp_path, yaml_text=yaml_text)
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    assert s.dataset.exhibit_types == ["EX-31", "EX-99"]
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        "mail:\n  noise: {png: 1.5}\n",
+        "dataset:\n  tenk_per_company: -1\n",
+        "dataset:\n  exhibit_types: ['']\n",
+    ],
+)
+def test_invalid_dataset_or_mail_raises_config_error(tmp_path: Path, section: str) -> None:
+    env_file, yaml_file = _write(tmp_path, yaml_text=YAML_TEXT + section)
+
+    with pytest.raises(ConfigError):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
 
 
 def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
