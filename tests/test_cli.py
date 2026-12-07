@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import Engine, func, select
 
-from conftest import RoutedGet
+from conftest import RoutedGet, write_rendered_dataset
 from quorum import cli
 from quorum.config import Settings
 from quorum.db.models import SecFiling
@@ -17,6 +17,8 @@ from quorum.sec.client import SecClient
 from quorum.sec.facts import companyfacts_url
 from quorum.sec.registry import COMPANY_TICKERS_URL, UniverseError
 from quorum.sec.submissions import SUBMISSIONS_BASE, submissions_url
+from quorum.simulator.download import catalog_path, write_catalog
+from quorum.simulator.mailer import SendResult
 
 AAPL, XYZ = "0000320193", "0000999001"
 
@@ -156,3 +158,124 @@ def test_main_returns_2_on_universe_error(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(cli, "run_sec_sync", fake_run)
 
     assert cli.main(["sec-sync"]) == cli.EXIT_CONFIG
+
+
+# --------------------------------------------------------------------------- build-dataset / send-emails / dataset-stats
+
+
+@pytest.fixture
+def dataset_main(monkeypatch: pytest.MonkeyPatch, dataset_settings: Settings, db_engine: Engine) -> Settings:
+    settings = dataset_settings.model_copy(
+        update={"mail_user": "sim@example.com", "mail_to": "inbox@example.com"}
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli, "setup_logging", lambda _log_dir: Path("unused"))
+    monkeypatch.setattr(cli, "get_engine", lambda: db_engine)
+    return settings
+
+
+def test_parser_dataset_commands() -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(["build-dataset"])
+    assert (args.step, args.only) == ("all", None)
+    assert parser.parse_args(["build-dataset", "--step", "render", "--only", "aapl"]).only == ["AAPL"]
+    args = parser.parse_args(
+        ["send-emails", "--n", "5", "--mode", "eml", "--split", "test", "--kind", "bundle"]
+    )
+    assert (args.n, args.mode, args.split, args.kind) == (5, "eml", "test", "bundle")
+    for bad in (
+        ["build-dataset", "--step", "mail"],
+        ["send-emails", "--n", "0", "--mode", "eml"],
+        ["send-emails", "--n", "5"],
+        ["send-emails", "--n", "5", "--mode", "fax"],
+        ["send-emails", "--n", "5", "--mode", "eml", "--kind", "huge"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad)
+
+
+def test_build_dataset_all_steps_on_empty_universe(
+    dataset_settings: Settings, sec_client: SecClient, db_engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="quorum.cli"):
+        code = cli.run_build_dataset(dataset_settings, "all", engine=db_engine, client=sec_client)
+
+    assert code == cli.EXIT_OK
+    assert "download: 0 filings" in caplog.text
+    assert "render: 0 documents" in caplog.text
+    assert "packets: 0 full, 0 bundle, 0 single" in caplog.text
+
+
+def test_build_dataset_packets_step_and_only_note(
+    dataset_main: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    write_rendered_dataset(dataset_main)
+
+    with caplog.at_level(logging.INFO, logger="quorum.cli"):
+        assert cli.main(["build-dataset", "--step", "packets", "--only", "BKA"]) == cli.EXIT_OK
+
+    assert "--only ignored" in caplog.text
+    assert "packets: 12 full, 4 bundle, 3 single" in caplog.text
+    assert "manifest check: OK" in caplog.text
+
+
+@pytest.mark.usefixtures("dataset_main")
+def test_build_dataset_without_catalog_exits_2(caplog: pytest.LogCaptureFixture) -> None:
+    assert cli.main(["build-dataset", "--step", "render"]) == cli.EXIT_CONFIG
+    assert "--step download" in caplog.text
+
+
+def test_build_dataset_render_failure_exits_1(dataset_main: Settings) -> None:
+    write_catalog(
+        catalog_path(dataset_main),
+        [
+            {
+                "cik": "0000000001",
+                "ticker": "AAA",
+                "sector": "Tech",
+                "accession": "0000000001-24-000001",
+                "form": "10-K",
+                "report_date": None,
+                "sequence": 1,
+                "doc_type": "10-K",
+                "raw_type": "10-K",
+                "filename": "gone.pdf",
+                "path": "0000000001-24-000001/001_10-K_gone.pdf",
+                "is_main": True,
+            }
+        ],
+    )
+    assert cli.main(["build-dataset", "--step", "render"]) == cli.EXIT_FAILURES
+
+
+def test_send_emails_and_dataset_stats(dataset_main: Settings, caplog: pytest.LogCaptureFixture) -> None:
+    write_rendered_dataset(dataset_main)
+    assert cli.main(["build-dataset", "--step", "packets"]) == cli.EXIT_OK
+
+    with caplog.at_level(logging.INFO, logger="quorum.cli"):
+        assert cli.main(["send-emails", "--n", "3", "--mode", "eml", "--kind", "full"]) == cli.EXIT_OK
+        assert cli.main(["dataset-stats"]) == cli.EXIT_OK
+
+    assert len(list(dataset_main.paths.eml_outbox_dir.glob("pkt_*.eml"))) == 3
+    assert "send-emails (eml): 3 sent" in caplog.text
+    assert "dataset: 19 packets" in caplog.text
+
+    first = next((dataset_main.paths.packets_dir / "pdf").glob("pkt_*.pdf"))
+    first.write_bytes(b"corrupt")
+    assert cli.main(["dataset-stats"]) == cli.EXIT_FAILURES
+
+
+@pytest.mark.usefixtures("dataset_main")
+def test_send_emails_without_packets_exits_2() -> None:
+    assert cli.main(["send-emails", "--n", "1", "--mode", "eml"]) == cli.EXIT_CONFIG
+
+
+def test_send_emails_smtp_error_exits_1(dataset_main: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_rendered_dataset(dataset_main)
+    cli.run_build_dataset(dataset_main, "packets")
+
+    def fake_send(*_args: object, **_kwargs: object) -> SendResult:
+        return SendResult(matching=19, sent=1, error="pkt_0002: SMTPServerDisconnected: gone")
+
+    monkeypatch.setattr(cli, "send_emails", fake_send)
+    assert cli.main(["send-emails", "--n", "2", "--mode", "smtp"]) == cli.EXIT_FAILURES

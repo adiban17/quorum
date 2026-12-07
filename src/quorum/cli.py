@@ -15,11 +15,25 @@ from sqlalchemy.orm import Session
 from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
+from quorum.eval.dataset_stats import compute_stats, format_stats
 from quorum.logging_setup import setup_logging
 from quorum.sec.client import SecClient
 from quorum.sec.facts import load_field_concept_map, sync_facts
 from quorum.sec.registry import UniverseError, load_registry, mark_universe
 from quorum.sec.submissions import sync_submissions
+from quorum.simulator.download import DownloadResult, run_download
+from quorum.simulator.files import DatasetError, Row
+from quorum.simulator.mailer import MODES, SendResult, send_emails
+from quorum.simulator.packets import (
+    KIND_BUNDLE,
+    KIND_FULL,
+    KIND_SINGLE,
+    SPLIT_TEST,
+    SPLIT_TRAIN,
+    PacketsResult,
+    build_packets,
+)
+from quorum.simulator.render import RenderResult, render_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +188,125 @@ def _cmd_sec_sync(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_FAILURES if summary.failures else EXIT_OK
 
 
+# --------------------------------------------------------------------------- build-dataset
+
+BUILD_STEPS = ("download", "render", "packets")
+
+
+def format_download_summary(result: DownloadResult) -> list[str]:
+    lines = [
+        (
+            f"download: {result.filings} filings, {result.documents} documents "
+            f"({result.downloaded} downloaded, {result.already_on_disk} already on disk), "
+            f"{len(result.failures)} failures"
+        )
+    ]
+    lines += [f"  {f.ticker} {f.accession}: {f.message}" for f in result.failures]
+    return lines
+
+
+def format_render_summary(result: RenderResult) -> list[str]:
+    return [
+        (
+            f"render: {result.total} documents ({result.rendered} rendered, {result.copied} copied, "
+            f"{result.existing} already on disk), {result.skipped_too_long} too long, {result.failed} failed, "
+            f"{result.blocked_requests} remote requests blocked"
+        )
+    ]
+
+
+def format_packets_summary(result: PacketsResult) -> list[str]:
+    lines = [
+        (
+            f"packets: {result.full} full, {result.bundle} bundle, {result.single} single, "
+            f"{result.dropped} dropped as too large, {result.pages:,} pages; companies "
+            f"{result.companies.get(SPLIT_TRAIN, 0)} train / {result.companies.get(SPLIT_TEST, 0)} test"
+        ),
+        f"  manifest check: {'OK' if not result.errors else f'{len(result.errors)} problem(s)'}",
+    ]
+    lines += [f"    {error}" for error in result.errors]
+    return lines
+
+
+def _render_progress(index: int, total: int, row: Row, status: str) -> None:
+    logger.info(
+        "render [%d/%d] %s %s %s: %s", index, total, row["ticker"], row["accession"], row["raw_type"], status
+    )
+
+
+def run_build_dataset(
+    settings: Settings,
+    step: str = "all",
+    only: Sequence[str] | None = None,
+    engine: Engine | None = None,
+    client: SecClient | None = None,
+) -> int:
+    """Run the dataset build steps in order and log a summary per step. Returns the exit code."""
+    steps = BUILD_STEPS if step == "all" else (step,)
+    failed = False
+    if "download" in steps:
+        engine = engine or get_engine()
+        init_db(engine)
+        with get_session(engine) as session:
+            downloaded = run_download(session, client or SecClient(settings), settings, only)
+        _log_lines(format_download_summary(downloaded))
+        failed |= bool(downloaded.failures)
+    if "render" in steps:
+        rendered = render_catalog(settings, only, progress=_render_progress)
+        _log_lines(format_render_summary(rendered))
+        failed |= rendered.failed > 0
+    if "packets" in steps:
+        if only:
+            logger.info("packets: --only ignored; packets are always rebuilt from every rendered document")
+        packets = build_packets(settings)
+        _log_lines(format_packets_summary(packets))
+        failed |= bool(packets.errors)
+    return EXIT_FAILURES if failed else EXIT_OK
+
+
+def _cmd_build_dataset(args: argparse.Namespace, settings: Settings) -> int:
+    return run_build_dataset(settings, args.step, args.only)
+
+
+# --------------------------------------------------------------------------- send-emails / dataset-stats
+
+
+def format_send_summary(result: SendResult, mode: str) -> list[str]:
+    lines = [
+        (
+            f"send-emails ({mode}): {result.sent} sent, {result.zipped} zipped; "
+            f"{result.matching} packets match the filters, {result.already_sent} were already sent"
+        )
+    ]
+    if result.error:
+        lines.append(f"  stopped: {result.error}")
+    return lines
+
+
+def _cmd_send_emails(args: argparse.Namespace, settings: Settings) -> int:
+    result = send_emails(settings, args.n, args.mode, split=args.split, kind=args.kind)
+    _log_lines(format_send_summary(result, args.mode))
+    return EXIT_FAILURES if result.error else EXIT_OK
+
+
+def _cmd_dataset_stats(args: argparse.Namespace, settings: Settings) -> int:
+    stats = compute_stats(settings)
+    _log_lines(format_stats(stats))
+    return EXIT_FAILURES if stats.errors else EXIT_OK
+
+
+def _log_lines(lines: Sequence[str]) -> None:
+    for line in lines:
+        logger.info(line)
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
+
+
 # --------------------------------------------------------------------------- entry point
 
 
@@ -190,6 +323,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sync only these universe tickers (registry and universe are still refreshed).",
     )
     sec_sync.set_defaults(handler=_cmd_sec_sync)
+
+    build = commands.add_parser("build-dataset", help="Download, render and assemble the demo packets.")
+    build.add_argument(
+        "--step", choices=(*BUILD_STEPS, "all"), default="all", help="Run one step (default: all)."
+    )
+    build.add_argument(
+        "--only",
+        nargs="+",
+        metavar="TICKER",
+        type=str.upper,
+        help="Download/render only these tickers and merge them into the existing files.",
+    )
+    build.set_defaults(handler=_cmd_build_dataset)
+
+    send = commands.add_parser("send-emails", help="Email packets (smtp) or write them as .eml files (eml).")
+    send.add_argument("--n", type=_positive_int, required=True, help="How many unsent packets to send.")
+    send.add_argument("--mode", choices=MODES, required=True)
+    send.add_argument("--split", choices=(SPLIT_TRAIN, SPLIT_TEST))
+    send.add_argument("--kind", choices=(KIND_FULL, KIND_BUNDLE, KIND_SINGLE))
+    send.set_defaults(handler=_cmd_send_emails)
+
+    stats = commands.add_parser("dataset-stats", help="Packet statistics and manifest validation.")
+    stats.set_defaults(handler=_cmd_dataset_stats)
     return parser
 
 
@@ -199,7 +355,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = get_settings()
         setup_logging(settings.paths.logs_dir)
         return args.handler(args, settings)
-    except (ConfigError, UniverseError) as exc:
+    except (ConfigError, UniverseError, DatasetError) as exc:
         logger.error("%s", exc)
         return EXIT_CONFIG
 

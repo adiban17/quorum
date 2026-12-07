@@ -46,3 +46,60 @@
 - sec-sync --only TICKER...: still refreshes the registry and universe; tickers outside the universe are an
   error before any company is synced. The summary always counts over the whole universe in the database.
 - CLI exit codes: 0 all companies synced, 1 at least one company step failed, 2 config or universe error.
+- Dataset filing selection (simulator.download.select_filings): exact forms only. The newest
+  dataset.tenk_per_company "10-K" and tenq_per_company "10-Q" by report_date desc (NULLs last, then
+  filing_date, accession). 8-K: walk the 10 newest by filing_date and keep the first eightk_per_company whose
+  document index has a type starting "EX-99.1"; a failed index fetch/parse skips that 8-K and still counts.
+- Dataset download: keep the main document (type equals the form) plus exhibits whose base type
+  (EX-31.1 -> EX-31) is in dataset.exhibit_types, only .htm/.html/.txt/.pdf. Files go to
+  raw_html_dir/<accession>/<seq:03d>_<TYPE>_<filename> (missing sequence = 000), written atomically; a
+  non-empty file already on disk is never fetched again.
+- No main document: a filing with no supported document whose type equals its form is skipped whole (no
+  downloads, no catalog lines) and recorded as a failure "no main document". Any other per-filing error is
+  logged and recorded, and the run continues.
+- Catalog: raw_html_dir/catalog.jsonl, one line per document, sorted (ticker, accession, sequence), path
+  relative to raw_html_dir, failed filings left out. Without only it is rewritten whole each run.
+- Download only: unknown tickers raise UniverseError before any SEC request. With only, the existing
+  catalog is read first (a bad line raises before anything is written), those tickers' lines are replaced,
+  every other ticker's lines are kept, and the result is re-sorted.
+- Manifest isolation: packets.py writes manifest.jsonl (ground truth) and packets.jsonl (the same minus docs).
+  The mailer reads only packets.jsonl; validate_manifest takes in-memory entries; dataset-stats lives in
+  quorum.eval.dataset_stats, the only reader of manifest.jsonl. packets_dir also holds splits.jsonl and
+  sent_log.jsonl.
+- Render: rendered.jsonl (pdf_dir) = catalog fields + pdf_path (relative to pdf_dir), page_count, status
+  (ok | skipped_too_long | failed), error; full rewrite without --only, merged with it (unknown ticker =
+  UniverseError). PDFs go to pdf_dir/<accession>/<seq:03d>_<TYPE>.pdf, written atomically; a PDF on disk
+  that opens with >= 1 page is reused, failed rows are retried. Exhibits over max_exhibit_pages are
+  skipped_too_long (PDF kept on disk); main documents never are. One failed document never stops the run;
+  a browser that cannot start does.
+- Render browser: Chromium started lazily (only when an .htm/.html/.txt needs rendering), one context with
+  JavaScript off and context.route aborting every non-file:// request. The page is replaced after any
+  render error (timeout, crash) and after every 100 browser renders. Progress goes through a callback the
+  CLI logs every 25 docs.
+- Browser tests are marked @pytest.mark.browser and skipped (reason names `playwright install chromium`)
+  when Playwright's Chromium is not installed.
+- Split: company level from every rendered.jsonl row. Per sector (sorted; missing = "Unknown"), shuffle the
+  sorted tickers with Random(seed); the first test_companies_per_sector are test, the rest train.
+- Packets: always rebuilt from rendered.jsonl status ok with one Random(seed). FULL per 10-K/10-Q filing in
+  (ticker, accession) order, main then exhibits by sequence; skipped if the main is not ok. BUNDLE draws
+  from 10-Q mains, 8-K mains, EX-99.1* and EX-21; SINGLE from 8-K mains, EX-99.1* and EX-21. No document is
+  used twice across BUNDLE and SINGLE. Each bundle/single picks its split weighted by remaining
+  candidates; a bundle takes one doc from each of 2-3 distinct companies of that split, shuffled.
+- Packet files: merged with insert_pdf and saved garbage=3, deflate=True, no_new_id=True (no random trailer
+  /ID, so the same inputs give the same sha256). Packets over max_packet_mb are dropped with a warning
+  before an id is assigned, so ids pkt_0001... have no gaps (FULL, then BUNDLE, then SINGLE). size_mb is
+  MiB. Attachment names come only from docs_YYYY_MM_DD.pdf, scanNNNN.pdf, "Q<n> pack.pdf",
+  filings_batch_<n>.pdf.
+- validate_manifest: ranges contiguous from page 1, non-overlapping, ending at page_count; file exists with
+  matching page count and sha256; no company in more than one split. Errors make build-dataset and
+  dataset-stats exit 1.
+- send-emails: a packet counts as sent when sent_log.jsonl has its (packet_id, sha256, mode). The filtered
+  packets (sorted by packet_id) are shuffled with Random(f"{seed}:send:{mode}") and the first n unsent are
+  chosen, so small batches mix kinds and walk one stable order. Every PDF's sha256 is checked before any
+  email goes out. Noise draws (png, txt, zip) use Random(f"{seed}:{packet_id}"); zip puts the PDF in
+  <stem>.zip under its attachment name. SMTP: one STARTTLS+login connection per mail.batch_size emails,
+  mail.pause_seconds between emails; an SMTP error stops the run (exit 1), with sent emails kept in the
+  log. sent_log lines are appended and fsynced per email; the password is only passed to login().
+- build-dataset --only applies to download and render; the packets step always rebuilds from everything.
+  Exit codes: 2 for ConfigError / UniverseError / DatasetError (an earlier step's output is missing),
+  1 for download failures, failed renders, manifest problems or an SMTP error, otherwise 0.
