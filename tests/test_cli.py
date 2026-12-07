@@ -1,0 +1,158 @@
+"""Tests for quorum.cli sec-sync. No network: SEC responses come from tests/fixtures."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import pytest
+from sqlalchemy import Engine, func, select
+
+from conftest import RoutedGet
+from quorum import cli
+from quorum.config import Settings
+from quorum.db.models import SecFiling
+from quorum.db.session import get_session
+from quorum.sec.client import SecClient
+from quorum.sec.facts import companyfacts_url
+from quorum.sec.registry import COMPANY_TICKERS_URL, UniverseError
+from quorum.sec.submissions import SUBMISSIONS_BASE, submissions_url
+
+AAPL, XYZ = "0000320193", "0000999001"
+
+
+@pytest.fixture
+def universe(sec_settings: Settings, routed_get: RoutedGet) -> Settings:
+    """AAPL fully served; XYZ's submissions are served but its companyfacts 404."""
+    csv_path = sec_settings.paths.companies_csv
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    csv_path.write_text("ticker,sector\nXYZ,Financials\nAAPL,Technology\n")
+
+    routed_get.add(COMPANY_TICKERS_URL, "company_tickers_sample.json")
+    routed_get.add(submissions_url(AAPL), "submissions_aapl.json")
+    routed_get.add(companyfacts_url(AAPL), "companyfacts_sample.json")
+    routed_get.add(submissions_url(XYZ), "submissions_bank.json")
+    routed_get.add(SUBMISSIONS_BASE + "CIK0000999001-submissions-001.json", "submissions_bank_page1.json")
+    routed_get.add(SUBMISSIONS_BASE + "CIK0000999001-submissions-002.json", "submissions_bank_page2.json")
+    return sec_settings
+
+
+def _ten_ks(engine: Engine, cik: str) -> int:
+    with get_session(engine) as s:
+        return s.scalar(select(func.count()).where(SecFiling.cik == cik, SecFiling.form == "10-K"))
+
+
+def test_progress_line_format() -> None:
+    line = cli.progress_line(12, 40, "JPM", {"10-K": 3, "10-Q": 8, "8-K": 41, "10-K/A": 1}, 2310)
+    assert line == "[12/40] JPM: 3 10-K, 8 10-Q, 41 8-K, 2,310 facts"
+    assert cli.progress_line(1, 1, "X", {}, 0) == "[1/1] X: 0 10-K, 0 10-Q, 0 8-K, 0 facts"
+
+
+def test_sec_sync_continues_past_a_failing_company(
+    universe: Settings, sec_client: SecClient, db_engine: Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.INFO, logger="quorum.cli"):
+        summary = cli.run_sec_sync(universe, sec_client, db_engine)
+
+    assert summary.processed == 2
+    assert summary.universe_count == 2
+    assert summary.ten_k_filings == 5  # AAPL 2 + XYZ 3 (overflow pages)
+    assert summary.companies_with_assets == 1
+    assert summary.companies_with_revenue == 1
+    assert [(f.ticker, f.step) for f in summary.failures] == [("XYZ", "facts")]
+    assert "404" in summary.failures[0].message
+    assert summary.elapsed_seconds >= 0
+
+    messages = [r.getMessage() for r in caplog.records if r.name == "quorum.cli"]
+    assert "[1/2] AAPL: 2 10-K, 2 10-Q, 1 8-K, 6 facts" in messages
+    assert any(m.startswith("[2/2] XYZ: FAILED at facts: SecHttpError") for m in messages)
+    assert _ten_ks(db_engine, XYZ) == 3  # the facts failure did not roll back XYZ's filings
+
+
+def test_sec_sync_only_filters_companies(
+    universe: Settings, sec_client: SecClient, routed_get: RoutedGet, db_engine: Engine
+) -> None:
+    summary = cli.run_sec_sync(universe, sec_client, db_engine, only=["aapl"])
+
+    assert summary.processed == 1
+    assert summary.failures == []
+    assert submissions_url(XYZ) not in routed_get.calls
+    assert summary.universe_count == 2  # stats still cover the whole universe
+
+
+def test_sec_sync_only_rejects_tickers_outside_universe(
+    universe: Settings, sec_client: SecClient, db_engine: Engine
+) -> None:
+    with pytest.raises(UniverseError, match="MSFT, NOPE"):
+        cli.run_sec_sync(universe, sec_client, db_engine, only=["NOPE", "MSFT"])
+
+
+def test_format_summary_lists_failures() -> None:
+    summary = cli.SyncSummary(
+        processed=40,
+        universe_count=40,
+        ten_k_filings=1234,
+        companies_with_assets=40,
+        companies_with_revenue=39,
+        elapsed_seconds=12.34,
+        failures=[cli.Failure("JPM", "facts", "SecHttpError: boom")],
+    )
+    lines = cli.format_summary(summary)
+
+    assert lines[0] == "sec-sync finished in 12.3s (40 companies synced)"
+    assert "1,234" in lines[2]
+    assert lines[-1] == "    JPM (facts): SecHttpError: boom"
+
+
+# --------------------------------------------------------------------------- argument parsing / main
+
+
+def test_parser_upper_cases_only() -> None:
+    args = cli.build_parser().parse_args(["sec-sync", "--only", "aapl", "jpm"])
+    assert args.command == "sec-sync"
+    assert args.only == ["AAPL", "JPM"]
+    assert cli.build_parser().parse_args(["sec-sync"]).only is None
+
+
+def test_parser_requires_a_command() -> None:
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args([])
+
+
+@pytest.fixture
+def patched_main(monkeypatch: pytest.MonkeyPatch, sec_settings: Settings, db_engine: Engine) -> None:
+    monkeypatch.setattr(cli, "get_settings", lambda: sec_settings)
+    monkeypatch.setattr(cli, "setup_logging", lambda _log_dir: Path("unused"))
+    monkeypatch.setattr(cli, "get_engine", lambda: db_engine)
+
+
+@pytest.mark.usefixtures("patched_main")
+@pytest.mark.parametrize(
+    ("failures", "expected"),
+    [([], cli.EXIT_OK), ([cli.Failure("JPM", "facts", "x")], cli.EXIT_FAILURES)],
+)
+def test_main_exit_code_reflects_failures(
+    monkeypatch: pytest.MonkeyPatch, failures: list[cli.Failure], expected: int
+) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(
+        settings: Settings, client: SecClient, engine: Engine, only: list[str] | None
+    ) -> cli.SyncSummary:
+        seen["only"] = only
+        return cli.SyncSummary(failures=failures)
+
+    monkeypatch.setattr(cli, "run_sec_sync", fake_run)
+
+    assert cli.main(["sec-sync", "--only", "jpm"]) == expected
+    assert seen["only"] == ["JPM"]
+
+
+@pytest.mark.usefixtures("patched_main")
+def test_main_returns_2_on_universe_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(*_args: object, **_kwargs: object) -> cli.SyncSummary:
+        raise UniverseError("Tickers not found in the SEC registry: NOPE")
+
+    monkeypatch.setattr(cli, "run_sec_sync", fake_run)
+
+    assert cli.main(["sec-sync"]) == cli.EXIT_CONFIG

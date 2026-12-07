@@ -1,1 +1,18 @@
-# Quorum settings: paths, thresholds, splitter choice, worker interval. Loaded by quorum.config.
+# Quorum settings. Secrets live in .env, never here.
+paths:
+  data_dir: data
+  db_path: data/quorum.db
+  sec_cache_dir: data/sec_cache
+  companies_csv: config/companies.csv
+  field_concepts: config/field_concepts.yaml
+  logs_dir: logs
+
+sec:
+  max_requests_per_second: 5      # SEC limit is 10; we stay well under
+  timeout_seconds: 30
+  retries: 3
+  cache_ttl_hours:                # archives (/Archives/) never expire
+    registry: 168
+    submissions: 24
+    facts: 24
+  keep_forms: ["10-K", "10-K/A", "10-Q", "10-Q/A", "8-K"]
