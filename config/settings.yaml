@@ -6,6 +6,29 @@ paths:
   companies_csv: config/companies.csv
   field_concepts: config/field_concepts.yaml
   logs_dir: logs
+    
+  # add inside the existing "paths:" block:
+  raw_html_dir: data/raw_html
+  pdf_dir: data/pdf
+  packets_dir: data/packets
+  eml_outbox_dir: data/eml_outbox
+
+dataset:
+  seed: 42
+  tenk_per_company: 2
+  tenq_per_company: 2
+  eightk_per_company: 1            # an 8-K that has an EX-99.1 press release
+  exhibit_types: [EX-4, EX-10, EX-19, EX-21, EX-23, EX-31, EX-32, EX-97, EX-99]
+  max_exhibit_pages: 40            # longer exhibits are skipped
+  test_companies_per_sector: 2     # 2 test + 6 train per sector
+  bundle_packets: 40
+  single_packets: 25
+  max_packet_mb: 20                # Gmail's limit is 25 MB
+
+mail:
+  batch_size: 10
+  pause_seconds: 2
+  noise: {png: 0.2, txt: 0.2, zip: 0.2}
 
 sec:
   max_requests_per_second: 5      # SEC limit is 10; we stay well under
