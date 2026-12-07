@@ -13,13 +13,21 @@ import pytest
 from quorum.config import Settings, SplitSettings
 from quorum.eval import split_data
 from quorum.eval import train_splitter as ts
-from quorum.eval.split_data import EvalPacket, cache_path, cached_features, load_split_packets
+from quorum.eval.split_data import (
+    FEATURES_VERSION,
+    EvalPacket,
+    cache_path,
+    cached_features,
+    file_sha256,
+    load_split_packets,
+)
 from quorum.eval.train_splitter import (
     FoldPlan,
     TrainData,
     balanced_weights,
     company_folds,
     format_train_result,
+    oof_path,
     oof_probabilities,
     recommend,
     run_ablation,
@@ -31,7 +39,7 @@ from quorum.pdfutils.pages import extract_page_features
 from quorum.simulator.files import DatasetError
 from quorum.split.hybrid import HybridSplitter
 from quorum.split.pairwise import BASELINE, MODEL_VERSION, PairwiseSplitter, Variant, model_path
-from split_support import annual_filing, full_packet, write_manifest
+from split_support import annual_filing, body, full_packet, write_manifest, write_pdf
 
 SECTORS = {"AAA": "Banks", "BBB": "Banks", "CCC": "Banks", "DDD": "Tech", "EEE": "Tech", "FFF": "Tech"}
 
@@ -233,10 +241,25 @@ def test_train_splitter_end_to_end(train_settings: Settings) -> None:
     }
 
     bundle = joblib.load(model_path(train_settings))
-    assert bundle["version"] == MODEL_VERSION == 2
+    assert bundle["version"] == MODEL_VERSION == 3
     assert bundle["variant"]["name"] == result.chosen_variant
     assert bundle["threshold"] == result.threshold
     assert bundle["validation"]["recommended_method"] == "rules"
+
+    sidecar = joblib.load(oof_path(train_settings))
+    assert result.oof_path == str(oof_path(train_settings))
+    assert sidecar["trained_at"] == bundle["trained_at"] and sidecar["version"] == 3
+    assert sidecar["variant"] == bundle["variant"]
+    assert (sidecar["threshold"], sidecar["veto_threshold"], sidecar["strong_threshold"]) == (
+        bundle["threshold"],
+        bundle["veto_threshold"],
+        bundle["strong_threshold"],
+    )
+    train_ids = {p.packet_id for p in load_split_packets(train_settings, "train")}
+    assert len(sidecar["probs"]) == result.oof_packets and set(sidecar["probs"]) <= train_ids
+    for packet in load_split_packets(train_settings, "train"):
+        if packet.packet_id in sidecar["probs"]:
+            assert len(sidecar["probs"][packet.packet_id]) == packet.page_count - 1
 
     (test_packet,) = load_split_packets(train_settings, "test")
     pages = extract_page_features(test_packet.path)
@@ -271,7 +294,12 @@ def test_feature_cache_is_reused_and_versioned(
     _dataset(train_settings)
     (packet,) = load_split_packets(train_settings, "test")
     first = cached_features(train_settings, packet)
-    assert cache_path(train_settings, packet.sha256).is_file()
+    key = cache_path(train_settings, packet.packet_id, file_sha256(packet.path))
+    assert key.is_file()
+    assert (
+        key.name == f"pkt_0008_{file_sha256(packet.path)}_v{FEATURES_VERSION}.joblib"
+        and FEATURES_VERSION == 3
+    )
 
     def boom(_path: Path) -> list:
         raise AssertionError("cache was not used")
@@ -279,6 +307,28 @@ def test_feature_cache_is_reused_and_versioned(
     monkeypatch.setattr(split_data, "extract_page_features", boom)
     assert cached_features(train_settings, packet) == first
 
-    joblib.dump({"version": 1, "pages": []}, cache_path(train_settings, packet.sha256))
+    joblib.dump({"version": 2, "pages": []}, key)
     with pytest.raises(AssertionError, match="cache was not used"):
-        cached_features(train_settings, packet)  # version 1 (old footer rule): recomputed
+        cached_features(train_settings, packet)  # an old version inside the file: recomputed
+
+
+def test_changed_pdf_bytes_miss_the_cache(train_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    _dataset(train_settings)
+    (packet,) = load_split_packets(train_settings, "test")
+    cached_features(train_settings, packet)
+    calls: list[Path] = []
+    real = split_data.extract_page_features
+
+    def counting(path: Path) -> list:
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(split_data, "extract_page_features", counting)
+    cached_features(train_settings, packet)
+    assert calls == []  # same bytes: a hit
+
+    write_pdf(packet.path, [body("TTT", 3)])  # re-rendered packet, same packet_id and manifest sha256
+    pages = cached_features(train_settings, packet)
+
+    assert calls == [packet.path] and len(pages) == 1
+    assert len(list(train_settings.paths.features_dir.glob("pkt_0008_*.joblib"))) == 2

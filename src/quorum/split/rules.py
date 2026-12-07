@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
-from quorum.pdfutils.pages import PageFeatures
+from quorum.pdfutils.pages import PageFeatures, footer_step
 from quorum.split.base import normalise_starts
 
 HEADER_LINES = 3  # exhibit headers and signature titles must be this close to the top
@@ -45,11 +45,12 @@ def page_signals(page: PageFeatures, prev: PageFeatures | None = None) -> dict[s
         "press_release": bool(_IMMEDIATE.search(top_text))
         or any(_REPORTS.search(line) and _QUARTER_RESULTS.search(line) for line in page.top_lines),
         "certification": bool(_CERTIFICATION.search(top_text)),
+        # Both numbers known, same section (page 98 then F-1 is not a reset), back to 1 after a higher number.
         "page_reset": (
             prev is not None
+            and footer_step(prev, page) == "breaks"
             and page.footer_page_number == 1
-            and prev.footer_page_number is not None
-            and prev.footer_page_number > 1
+            and (prev.footer_page_number or 0) > 1
         ),
         "exhibit_index": bool(_EXHIBIT_INDEX.search(top_text)),
         "blank": page.char_count < BLANK_CHARS,

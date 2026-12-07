@@ -17,8 +17,9 @@ from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
 from quorum.db.status import EmailSource, PacketStatus
 from quorum.eval.dataset_stats import compute_stats, format_stats
+from quorum.eval.split_diagnose import DEFAULT_TOP as DIAGNOSE_TOP
 from quorum.eval.split_diagnose import METHODS as DIAGNOSE_METHODS
-from quorum.eval.split_diagnose import diagnose
+from quorum.eval.split_diagnose import diagnose, diagnose_oof
 from quorum.eval.split_eval import evaluate_split, format_split_eval
 from quorum.eval.train_splitter import format_train_result, train_splitter
 from quorum.ingest.run import IngestSummary, run_ingest
@@ -362,7 +363,10 @@ def _cmd_diagnose_split(args: argparse.Namespace, settings: Settings) -> int:
     def scan_progress(done: int, total: int) -> None:
         logger.info("diagnose-split EDGAR scan: %d/%d rendered documents", done, total)
 
-    result = diagnose(settings, args.packet, args.method, args.edgar_scan, progress=scan_progress)
+    if args.oof:
+        result = diagnose_oof(settings, args.top, args.method, args.edgar_scan, progress=scan_progress)
+    else:
+        result = diagnose(settings, args.packet, args.method, args.edgar_scan, progress=scan_progress)
     _log_lines(result.lines)
     logger.info("diagnose-split: report %s", result.report_path)
     if result.unknown:
@@ -516,7 +520,19 @@ def build_parser() -> argparse.ArgumentParser:
         "diagnose-split",
         help="Explain split errors on manifest packets; write reports/split_error_analysis.md.",
     )
-    diagnose_cmd.add_argument("--packet", nargs="+", required=True, metavar="ID", help="e.g. pkt_0112")
+    which_packets = diagnose_cmd.add_mutually_exclusive_group(required=True)
+    which_packets.add_argument(
+        "--packet",
+        nargs="+",
+        metavar="ID",
+        help="Manifest packets (test packets: use sparingly), e.g. pkt_0112.",
+    )
+    which_packets.add_argument(
+        "--oof", action="store_true", help="The train packets with the most out-of-fold errors (preferred)."
+    )
+    diagnose_cmd.add_argument(
+        "--top", type=_positive_int, default=DIAGNOSE_TOP, help="With --oof: packets per method (default 5)."
+    )
     diagnose_cmd.add_argument(
         "--method", choices=DIAGNOSE_METHODS, help="One method (default: every available)."
     )

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pytest
 from sqlalchemy import Engine
@@ -15,29 +15,22 @@ from quorum import cli
 from quorum.config import Settings, SplitSettings
 from quorum.eval.split_data import load_split_packets
 from quorum.eval.split_diagnose import (
+    OOF_HEADER,
     REPORT_NAME,
+    TEST_WARNING,
     diagnose,
+    diagnose_oof,
     diagnose_packet,
     format_report,
     has_edgar_line,
     scan_edgar_headers,
 )
-from quorum.eval.train_splitter import train_splitter
-from quorum.pdfutils.pages import PageFeatures, extract_page_features
+from quorum.eval.train_splitter import oof_path, train_splitter
+from quorum.pdfutils.pages import extract_page_features
 from quorum.simulator.download import CATALOG_FIELDS
 from quorum.simulator.files import DatasetError, write_jsonl
 from quorum.simulator.render import rendered_path
 from split_support import body, exhibit, full_packet, write_manifest, write_pdf
-
-
-class FixedSplitter:
-    method = "fixed"
-
-    def __init__(self, starts: list[int]) -> None:
-        self.starts = starts
-
-    def predict_starts(self, pages: Sequence[PageFeatures]) -> list[int]:
-        return self.starts
 
 
 def test_diagnose_packet_describes_each_error(sec_settings: Settings) -> None:
@@ -46,7 +39,7 @@ def test_diagnose_packet_describes_each_error(sec_settings: Settings) -> None:
     pages = extract_page_features(packet.path)
     probs = np.linspace(0.0, 0.9, len(pages) - 1)
 
-    diagnosis = diagnose_packet(packet, pages, FixedSplitter([0, 3, 6, 9]), "fixed", probs)
+    diagnosis = diagnose_packet(packet, pages, [0, 3, 6, 9], "fixed", probs)
 
     assert diagnosis.true_starts == [0, 6, 7, 9] and diagnosis.predicted == [0, 3, 6, 9]
     assert (diagnosis.false_starts, diagnosis.missed_starts) == (1, 1)
@@ -73,7 +66,7 @@ def test_no_probability_without_a_model(sec_settings: Settings) -> None:
     write_manifest(sec_settings, [full_packet("pkt_0001", "test", "ACME")])
     (packet,) = load_split_packets(sec_settings, "test")
     pages = extract_page_features(packet.path)
-    diagnosis = diagnose_packet(packet, pages, FixedSplitter([0]), "fixed", None)
+    diagnosis = diagnose_packet(packet, pages, [0], "fixed", None)
     assert all(e.probability is None for e in diagnosis.errors)
     assert "| missed start | 7 [6] | n/a |" in "\n".join(format_report([diagnosis], [], None, False))
 
@@ -110,7 +103,9 @@ def _rendered_row(ticker: str, doc_type: str, pdf_path: str, pages: int) -> dict
             "path": "f.htm",
         }
     )
-    row.update({"pdf_path": pdf_path, "page_count": pages, "status": "ok", "error": None})
+    row.update(
+        {"pdf_path": pdf_path, "page_count": pages, "status": "ok", "error": None, "render_version": 2}
+    )
     return row
 
 
@@ -209,3 +204,104 @@ def test_diagnose_cli(
     assert any(m.startswith("diagnose-split: report ") for m in messages)
     assert "diagnose-split: unknown packet ids: nope" in messages
     assert (settings.project_root / "reports" / REPORT_NAME).is_file()
+
+
+# --------------------------------------------------------------------------- headers and --oof
+
+
+def _three_companies(settings: Settings) -> None:
+    write_manifest(
+        settings,
+        [full_packet(f"pkt_{i:04d}", "train", t) for i, t in enumerate(("AAA", "BBB", "CCC"), start=1)]
+        + [full_packet("pkt_0004", "test", "TTT")],
+    )
+
+
+def test_packet_mode_headers(sec_settings: Settings) -> None:
+    _three_companies(sec_settings)
+    test_only = diagnose(sec_settings, ["pkt_0004"], method="rules")
+    train_only = diagnose(sec_settings, ["pkt_0001"], method="rules")
+
+    assert any(TEST_WARNING in line for line in test_only.lines)
+    assert not any("in-sample" in line for line in test_only.lines)
+    assert not any(TEST_WARNING in line for line in train_only.lines)
+    assert any("in-sample" in line for line in train_only.lines)
+
+
+@pytest.fixture
+def trained(sec_settings: Settings) -> Settings:
+    _three_companies(sec_settings)
+    train_splitter(sec_settings)
+    return sec_settings
+
+
+def _edit_sidecar(settings: Settings, **changes: object) -> dict:
+    sidecar = joblib.load(oof_path(settings))
+    sidecar.update(changes)
+    joblib.dump(sidecar, oof_path(settings))
+    return sidecar
+
+
+def test_oof_diagnosis_picks_the_worst_packets(trained: Settings) -> None:
+    sidecar = joblib.load(oof_path(trained))
+    assert set(sidecar["probs"]) == {"pkt_0001", "pkt_0002", "pkt_0003"}  # train packets only
+    probs = dict(sidecar["probs"])
+    probs["pkt_0002"] = np.full_like(
+        probs["pkt_0002"], 0.999
+    )  # every page a start: 10 predicted, 3 true -> 7 false starts
+    few = np.array(probs["pkt_0001"])
+    few[1] = few[2] = 0.999  # two false starts
+    probs["pkt_0001"] = few
+    _edit_sidecar(trained, probs=probs)
+
+    one = diagnose_oof(trained, top=1, method="pairwise")
+    two = diagnose_oof(trained, top=2, method="pairwise")
+    every = diagnose_oof(trained, top=5)
+
+    assert [d.packet_id for d in one.diagnoses] == ["pkt_0002"]
+    assert [d.packet_id for d in two.diagnoses] == ["pkt_0002", "pkt_0001"]
+    assert two.diagnoses[0].false_starts == 7 and two.diagnoses[1].false_starts == 2
+    assert two.diagnoses[0].errors[0].probability == pytest.approx(0.999)
+    assert {d.method for d in every.diagnoses} == {"pairwise", "hybrid"}  # rules make no errors here
+    assert OOF_HEADER in one.lines[4] and "Worst 1 packets per method" in one.lines[4]
+    assert not any(TEST_WARNING in line for line in every.lines)
+    assert "pkt_0004" not in "\n".join(every.lines)  # test packets are never diagnosed out of fold
+    assert (trained.project_root / "reports" / REPORT_NAME).read_text().splitlines() == every.lines
+
+
+def test_oof_errors(trained: Settings) -> None:
+    with pytest.raises(DatasetError, match="supports rules, pairwise, hybrid"):
+        diagnose_oof(trained, method="llm")
+    _edit_sidecar(trained, trained_at="2000-01-01T00:00:00+00:00")
+    with pytest.raises(DatasetError, match="does not belong to the saved model"):
+        diagnose_oof(trained)
+    oof_path(trained).unlink()
+    with pytest.raises(DatasetError, match="not found; run: python -m quorum.cli train-splitter"):
+        diagnose_oof(trained)
+
+
+def test_oof_refuses_scores_for_unknown_packets(trained: Settings) -> None:
+    sidecar = joblib.load(oof_path(trained))
+    _edit_sidecar(trained, probs={**sidecar["probs"], "pkt_0099": np.zeros(3)})
+    with pytest.raises(DatasetError, match="not train packets in the manifest"):
+        diagnose_oof(trained)
+
+
+def test_oof_without_model(sec_settings: Settings) -> None:
+    _three_companies(sec_settings)
+    with pytest.raises(DatasetError, match="--oof"):
+        diagnose_oof(sec_settings)
+
+
+def test_oof_cli(
+    trained: Settings, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(cli, "get_settings", lambda: trained)
+    monkeypatch.setattr(cli, "setup_logging", lambda _log_dir: Path("unused"))
+    with caplog.at_level(logging.INFO, logger="quorum.cli"):
+        assert cli.main(["diagnose-split", "--oof", "--top", "3"]) == cli.EXIT_OK
+        assert cli.main(["diagnose-split", "--oof", "--method", "llm"]) == cli.EXIT_CONFIG
+    assert any(OOF_HEADER in r.getMessage() for r in caplog.records if r.name == "quorum.cli")
+    for argv in (["diagnose-split"], ["diagnose-split", "--oof", "--packet", "pkt_0001"]):
+        with pytest.raises(SystemExit):
+            cli.build_parser().parse_args(argv)

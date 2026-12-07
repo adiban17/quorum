@@ -56,6 +56,7 @@ VETO_GRID = np.round(np.arange(0.00, 0.501, 0.01), 2)
 STRONG_GRID = np.round(np.arange(0.80, 0.991, 0.01), 2)
 MAX_TFIDF_FEATURES = 20000
 ABLATION_NAME = "split_ablation.json"
+OOF_FILENAME = "splitter_oof.joblib"  # next to the model: OOF probabilities for diagnose-split --oof
 TFIDF_COLUMN = ALL_FEATURES.index("tfidf_cosine")
 
 VARIANTS: tuple[Variant, ...] = (
@@ -110,6 +111,10 @@ def labels(packet: EvalPacket) -> np.ndarray:
     """1 where page i (i = 1..n-1) starts a document."""
     starts = set(packet.true_starts)
     return np.asarray([int(i in starts) for i in range(1, packet.page_count)], dtype=int)
+
+
+def oof_path(settings: Settings) -> Path:
+    return settings.paths.models_dir / OOF_FILENAME
 
 
 def company_sectors(settings: Settings) -> dict[str, str]:
@@ -364,6 +369,7 @@ class TrainResult:
     final_packets: int = 0
     final_pages: int = 0
     model_path: str = ""
+    oof_path: str = ""
     ablation_path: str = ""
 
 
@@ -424,6 +430,18 @@ def train_splitter(
     joblib.dump(bundle, buffer)
     path = model_path(settings)
     write_atomic(path, buffer.getvalue())
+    sidecar = {
+        "version": bundle["version"],
+        "trained_at": trained_at,
+        "variant": best.variant.to_dict(),
+        "threshold": best.threshold,
+        "veto_threshold": veto,
+        "strong_threshold": strong,
+        "probs": {p.packet_id: probs[p.packet_id] for p in oof},
+    }
+    buffer = io.BytesIO()
+    joblib.dump(sidecar, buffer)
+    write_atomic(oof_path(settings), buffer.getvalue())
 
     result = TrainResult(
         folds=plan.k,
@@ -439,6 +457,7 @@ def train_splitter(
         final_packets=len(packets),
         final_pages=sum(p.page_count for p in packets),
         model_path=str(path),
+        oof_path=str(oof_path(settings)),
     )
     result.ablation_path = str(write_ablation_report(settings, result))
     return result
@@ -495,6 +514,7 @@ def format_train_result(result: TrainResult) -> list[str]:
     lines += [
         f"  recommended split.method (best out-of-fold F1): {result.recommended_method}",
         f"  final model: {result.final_packets} packets, {result.final_pages:,} pages -> {result.model_path}",
+        f"  out-of-fold probabilities (for diagnose-split --oof): {result.oof_path}",
         f"  ablation report: {result.ablation_path}",
     ]
     return lines

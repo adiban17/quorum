@@ -18,25 +18,40 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pymupdf
 
 from quorum.config import Settings
 from quorum.eval.split_data import EvalPacket, cached_features, load_split_packets
 from quorum.eval.split_eval import available_splitters
+from quorum.eval.train_splitter import method_starts, oof_path
 from quorum.fileio import write_atomic
 from quorum.pdfutils.pages import PageFeatures
 from quorum.simulator.files import DatasetError, require_jsonl
-from quorum.simulator.render import RENDER_FIELDS, STATUS_OK, rendered_path
+from quorum.simulator.packets import SPLIT_TEST, SPLIT_TRAIN
+from quorum.simulator.render import RENDER_FIELDS, RENDER_OPTIONAL, STATUS_OK, rendered_path
 from quorum.split.base import Splitter
 from quorum.split.hybrid import HybridSplitter
 from quorum.split.llm import LlmSplitter
-from quorum.split.pairwise import PairwiseSplitter, SplitterModelError, load_bundle, model_path
+from quorum.split.pairwise import (
+    PairwiseSplitter,
+    SplitterModelError,
+    load_bundle,
+    model_path,
+    rules_start_flags,
+)
 from quorum.split.rules import RulesSplitter, page_signals
 
 REPORT_NAME = "split_error_analysis.md"
 EDGAR_REPORT_NAME = "edgar_header_artifact.json"
 METHODS = ("rules", "pairwise", "hybrid", "llm")
+OOF_METHODS = ("rules", "pairwise", "hybrid")
+DEFAULT_TOP = 5
+TEST_WARNING = "TEST SET - use sparingly"
+OOF_HEADER = (
+    "OUT-OF-FOLD diagnosis (train companies; each packet scored by a model that never saw its companies)"
+)
 TOP_LINES_SHOWN = 3
 EDGAR_LINE = re.compile(
     r"^(EX-\d+(\.\d+)?[A-Z]?|10-K|10-Q|8-K)(/A)?\s+\d+\s+\S+\.(htm|html|txt)\b", re.IGNORECASE
@@ -53,6 +68,13 @@ class PageError:
     signals: tuple[str, ...]  # rules signals that fired
     footer: int | None
     top_lines: tuple[str, ...]
+    footer_prefix: str | None = None
+
+    @property
+    def footer_text(self) -> str:
+        if self.footer is None:
+            return "-"
+        return f"{self.footer_prefix}-{self.footer}" if self.footer_prefix else str(self.footer)
 
 
 @dataclass
@@ -86,12 +108,11 @@ class DiagnoseResult:
 def diagnose_packet(
     packet: EvalPacket,
     pages: Sequence[PageFeatures],
-    splitter: Splitter,
+    predicted: Sequence[int],
     method: str,
     probs: np.ndarray | None,
 ) -> PacketDiagnosis:
-    """Compare the splitter's starts with the truth and describe every wrong page."""
-    predicted = splitter.predict_starts(pages)
+    """Compare predicted starts with the truth and describe every wrong page."""
     truth = set(packet.true_starts)
     errors = []
     for page in sorted((set(predicted) - truth) | (truth - set(predicted))):
@@ -104,6 +125,7 @@ def diagnose_packet(
                 probability=float(probs[page - 1]) if probs is not None and page >= 1 else None,
                 signals=tuple(name for name, fired in signals.items() if fired),
                 footer=features.footer_page_number,
+                footer_prefix=features.footer_prefix,
                 top_lines=tuple(features.top_lines[:TOP_LINES_SHOWN]),
             )
         )
@@ -163,8 +185,33 @@ def diagnose(
         pages = cached_features(settings, packet)
         probs = scorer.boundary_scores(pages) if scorer is not None else None
         for name, splitter in splitters.items():
-            diagnoses.append(diagnose_packet(packet, pages, splitter, name, probs))
+            diagnoses.append(diagnose_packet(packet, pages, splitter.predict_starts(pages), name, probs))
 
+    splits = {packets[pid].split for pid in packet_ids if pid in packets}
+    notes = []
+    if SPLIT_TEST in splits:
+        notes.append(
+            f"**{TEST_WARNING}**: test packets are held out for the final evaluation; every look at them "
+            "leaks into later choices. Prefer diagnose-split --oof."
+        )
+    if SPLIT_TRAIN in splits:
+        notes.append(
+            "Train packets here are in-sample: the saved model was trained on them. Use diagnose-split --oof "
+            "for honest errors."
+        )
+    return _finish(settings, diagnoses, unknown, notes, scorer is not None, edgar_scan, progress)
+
+
+def _finish(
+    settings: Settings,
+    diagnoses: list[PacketDiagnosis],
+    unknown: list[str],
+    notes: list[str],
+    has_model: bool,
+    edgar_scan: bool,
+    progress: ProgressFn | None,
+) -> DiagnoseResult:
+    """Run or reload the EDGAR scan, then write reports/split_error_analysis.md."""
     reports_dir = settings.project_root / "reports"
     edgar_path = reports_dir / EDGAR_REPORT_NAME
     edgar: dict[str, Any] | None = None
@@ -177,10 +224,91 @@ def diagnose(
         except ValueError:
             edgar = None
 
-    lines = format_report(diagnoses, unknown, edgar, scorer is not None)
+    lines = format_report(diagnoses, unknown, edgar, has_model, notes)
     report_path = reports_dir / REPORT_NAME
     write_atomic(report_path, ("\n".join(lines) + "\n").encode("utf-8"))
     return DiagnoseResult(diagnoses, unknown, edgar, report_path, lines)
+
+
+def load_oof(settings: Settings) -> dict[str, Any]:
+    """The OOF sidecar saved by train-splitter, checked against the saved model. Raises DatasetError."""
+    try:
+        bundle = load_bundle(model_path(settings))
+    except (FileNotFoundError, SplitterModelError) as exc:
+        raise DatasetError(f"diagnose-split --oof: {exc}") from exc
+    path = oof_path(settings)
+    if not path.is_file():
+        raise DatasetError(
+            f"diagnose-split --oof: {path} not found; run: python -m quorum.cli train-splitter"
+        )
+    try:
+        sidecar = joblib.load(path)
+    except Exception as exc:  # any unpickling problem means the file is unusable
+        raise DatasetError(f"diagnose-split --oof: cannot read {path}: {exc}") from exc
+    if not isinstance(sidecar, dict) or sidecar.get("trained_at") != bundle["trained_at"]:
+        raise DatasetError(
+            f"diagnose-split --oof: {path} does not belong to the saved model; run: python -m quorum.cli "
+            "train-splitter"
+        )
+    return sidecar
+
+
+def diagnose_oof(
+    settings: Settings,
+    top: int = DEFAULT_TOP,
+    method: str | None = None,
+    edgar_scan: bool = False,
+    progress: ProgressFn | None = None,
+) -> DiagnoseResult:
+    """Diagnose the train packets with the most out-of-fold errors, per method (rules, pairwise, hybrid),
+    using the OOF probabilities saved by train-splitter: each packet is scored by a model that never saw its
+    companies. Raises DatasetError (no model or sidecar, they disagree, --method llm)."""
+    if method is not None and method not in OOF_METHODS:
+        raise DatasetError(f"diagnose-split --oof supports {', '.join(OOF_METHODS)}, not {method}")
+    sidecar = load_oof(settings)
+    probs: dict[str, np.ndarray] = sidecar["probs"]
+    packets = {p.packet_id: p for p in load_split_packets(settings, SPLIT_TRAIN)}
+    missing = sorted(set(probs) - set(packets))
+    if missing:
+        raise DatasetError(
+            f"diagnose-split --oof: {len(missing)} packets of the saved OOF scores are not train packets in "
+            "the manifest (dataset rebuilt?); run: python -m quorum.cli train-splitter"
+        )
+    methods = [method] if method else list(OOF_METHODS)
+
+    scored: list[tuple[str, int, str, PacketDiagnosis]] = []
+    for packet_id in sorted(probs):
+        packet = packets[packet_id]
+        pages = cached_features(settings, packet)
+        packet_probs = np.asarray(probs[packet_id])
+        if len(packet_probs) != max(len(pages) - 1, 0):
+            raise DatasetError(
+                f"diagnose-split --oof: {packet_id} changed since training; rerun train-splitter"
+            )
+        starts = method_starts(
+            np.asarray(rules_start_flags(pages)[1:], dtype=bool),
+            packet_probs,
+            len(pages),
+            sidecar["threshold"],
+            sidecar["veto_threshold"],
+            sidecar["strong_threshold"],
+        )
+        for name in methods:
+            diagnosis = diagnose_packet(packet, pages, starts[name], name, packet_probs)
+            scored.append((name, len(diagnosis.errors), packet_id, diagnosis))
+
+    diagnoses = []
+    for name in methods:
+        ranked = sorted((s for s in scored if s[0] == name and s[1] > 0), key=lambda s: (-s[1], s[2]))
+        diagnoses += [s[3] for s in ranked[:top]]
+    notes = [
+        (
+            f"{OOF_HEADER}. Worst {top} packets per method by boundary errors; variant "
+            f"{sidecar['variant']['name']}, pairwise threshold {sidecar['threshold']:.2f}, hybrid veto "
+            f"{sidecar['veto_threshold']:.2f} / strong {sidecar['strong_threshold']:.2f}."
+        )
+    ]
+    return _finish(settings, diagnoses, [], notes, True, edgar_scan, progress)
 
 
 # --------------------------------------------------------------------------- EDGAR artifact
@@ -198,7 +326,9 @@ def scan_edgar_headers(settings: Settings, progress: ProgressFn | None = None) -
     """Count rendered documents (rendered.jsonl, status ok) and pages carrying an EDGAR wrapper line,
     by doc_type and by ticker. Unreadable PDFs are listed under errors."""
     rows = [
-        r for r in require_jsonl(rendered_path(settings), RENDER_FIELDS, "render") if r["status"] == STATUS_OK
+        r
+        for r in require_jsonl(rendered_path(settings), RENDER_FIELDS, "render", RENDER_OPTIONAL)
+        if r["status"] == STATUS_OK
     ]
     totals = _counter()
     by_type: dict[str, dict[str, int]] = defaultdict(_counter)
@@ -244,6 +374,7 @@ def format_report(
     unknown: Sequence[str],
     edgar: dict[str, Any] | None,
     has_model: bool,
+    notes: Sequence[str] = (),
 ) -> list[str]:
     """Markdown lines (also logged to the console). Pages are 1-based, 0-based index in brackets."""
     lines = [
@@ -253,6 +384,8 @@ def format_report(
         "is in brackets. p = pairwise probability that the page starts a document"
         + ("." if has_model else " (no model: n/a)."),
     ]
+    for note in notes:
+        lines += ["", note]
     if unknown:
         lines += ["", f"Unknown packet ids: {', '.join(unknown)}"]
     current = None
@@ -280,7 +413,7 @@ def format_report(
             p = f"{e.probability:.2f}" if e.probability is not None else "n/a"
             lines.append(
                 f"| {e.error} | {e.page + 1} [{e.page}] | {p} | {', '.join(e.signals) or '-'} | "
-                f"{e.footer if e.footer is not None else '-'} | {_cell(' / '.join(e.top_lines)) or '-'} |"
+                f"{e.footer_text} | {_cell(' / '.join(e.top_lines)) or '-'} |"
             )
     lines += ["", "## EDGAR wrapper lines (known dataset artifact)", ""]
     if edgar is None:

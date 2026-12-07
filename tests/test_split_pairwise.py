@@ -58,7 +58,7 @@ def test_pair_features_keys_and_values() -> None:
     assert features["signal_exhibit_header"] == 1.0
     assert features["signal_cover_page"] == 0.0
     assert features["tfidf_cosine"] == 0.25
-    assert features["footer_continuity"] == 1.0
+    assert features["footer_continues"] == 1.0 and features["footer_breaks"] == 0.0
     assert features["char_ratio"] == pytest.approx(0.5)
     assert features["largest_font_size"] == 12.0
     assert features["top_upper_share"] == 1.0
@@ -70,8 +70,41 @@ def test_first_line_change_ignores_digits_and_case() -> None:
     cur = page(1, "Acme Corp page 4", footer=None)
     features = pair_features(prev, cur, 0.0)
     assert features["first_line_changed"] == 0.0
-    assert features["footer_continuity"] == 0.0
+    assert features["footer_continues"] == 0.0 and features["footer_breaks"] == 0.0  # cur footer missing
     assert pair_features(page(0), page(1), 0.0)["first_line_changed"] == 0.0  # both blank
+
+
+def footed(prefix: str | None, number: int | None) -> PageFeatures:
+    return PageFeatures(
+        index=0,
+        text=FILLER,
+        top_lines=["Body", FILLER],
+        char_count=80,
+        footer_prefix=prefix,
+        footer_page_number=number,
+    )
+
+
+@pytest.mark.parametrize(
+    ("prev", "cur", "continues", "breaks", "reset"),
+    [
+        ((None, 4), (None, 5), 1.0, 0.0, False),
+        ((None, 14), (None, 1), 0.0, 1.0, True),  # back to 1: a break and a page reset
+        ((None, 4), (None, 9), 0.0, 1.0, False),
+        ((None, 98), ("F", 1), 0.0, 0.0, False),  # F-1 after page 98: neither a break nor a reset
+        (("F", 1), ("F", 2), 1.0, 0.0, False),
+        (("F", 2), ("F", 5), 0.0, 1.0, False),
+        ((None, None), (None, 1), 0.0, 0.0, False),  # a missing footer never sets footer_breaks
+        ((None, 7), (None, None), 0.0, 0.0, False),
+        ((None, None), (None, None), 0.0, 0.0, False),
+    ],
+)
+def test_footer_features_truth_table(
+    prev: tuple, cur: tuple, continues: float, breaks: float, reset: bool
+) -> None:
+    features = pair_features(footed(*prev), footed(*cur), 0.0)
+    assert (features["footer_continues"], features["footer_breaks"]) == (continues, breaks)
+    assert features["signal_page_reset"] == float(reset)
 
 
 def test_context_features_use_neighbouring_rules_starts() -> None:

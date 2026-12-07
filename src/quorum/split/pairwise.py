@@ -17,16 +17,19 @@ import joblib
 import numpy as np
 
 from quorum.config import Settings
-from quorum.pdfutils.pages import PageFeatures
+from quorum.pdfutils.pages import PageFeatures, footer_step
 from quorum.split.base import normalise_starts
 from quorum.split.rules import SIGNAL_NAMES, is_start, page_signals
 
 MODEL_FILENAME = "splitter.joblib"
-MODEL_VERSION = 2  # 2: feature variants, context features, hybrid thresholds
+MODEL_VERSION = (
+    3  # 2: variants, context features, hybrid; 3: footer_continues / footer_breaks, new footer rule
+)
 
 EXTRA_FEATURES = (
     "tfidf_cosine",
-    "footer_continuity",
+    "footer_continues",
+    "footer_breaks",
     "char_ratio",
     "digit_ratio_diff",
     "largest_font_size",
@@ -101,16 +104,13 @@ def pair_features(prev: PageFeatures, cur: PageFeatures, tfidf_cosine: float) ->
     """Features of the boundary between prev and cur, keyed and ordered as BASE_FEATURES."""
     signals = page_signals(cur, prev)
     features: dict[str, float] = {f"signal_{name}": float(signals[name]) for name in SIGNAL_NAMES}
-    continuity = (
-        prev.footer_page_number is not None
-        and cur.footer_page_number is not None
-        and cur.footer_page_number == prev.footer_page_number + 1
-    )
+    step = footer_step(prev, cur)  # None when either footer is unknown or the sections differ
     prev_key, cur_key = _first_line_key(prev), _first_line_key(cur)
     features.update(
         {
             "tfidf_cosine": float(tfidf_cosine),
-            "footer_continuity": float(continuity),
+            "footer_continues": float(step == "continues"),
+            "footer_breaks": float(step == "breaks"),
             "char_ratio": (cur.char_count + 1) / (prev.char_count + 1),
             "digit_ratio_diff": cur.digit_ratio - prev.digit_ratio,
             "largest_font_size": cur.largest_font_size,

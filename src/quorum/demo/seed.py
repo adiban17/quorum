@@ -68,7 +68,7 @@ from quorum.paths import resolve_data_path, to_data_rel
 from quorum.simulator.files import DatasetError, Row, require_jsonl, write_atomic
 from quorum.simulator.mailer import SUBJECTS
 from quorum.simulator.packets import attachment_name, is_bundle_candidate, is_single_candidate, merge_pdfs
-from quorum.simulator.render import RENDER_FIELDS, STATUS_OK, rendered_path
+from quorum.simulator.render import RENDER_FIELDS, RENDER_OPTIONAL, STATUS_OK, rendered_path
 
 logger = logging.getLogger("quorum.demo.seed")
 
@@ -214,7 +214,7 @@ def copy_reference_data(source: Engine, session: Session) -> tuple[int, int, int
 
 
 def load_rendered(settings: Settings, ciks: set[str]) -> list[Row]:
-    rows = require_jsonl(rendered_path(settings), RENDER_FIELDS, "render")
+    rows = require_jsonl(rendered_path(settings), RENDER_FIELDS, "render", RENDER_OPTIONAL)
     return [r for r in rows if r["status"] == STATUS_OK and r["cik"] in ciks]
 
 

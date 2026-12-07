@@ -17,6 +17,7 @@ from quorum.db.status import EmailSource, PacketStatus
 from quorum.paths import to_data_rel
 from quorum.simulator.files import write_jsonl
 from quorum.simulator.packets import manifest_path, splits_path
+from quorum.simulator.render import RENDER_VERSION
 
 Line = tuple[str, float] | tuple[str, float, float]  # (text, font size[, baseline y])
 PageSpec = list[Line]
@@ -181,6 +182,7 @@ def write_manifest(
                 "split": split,
                 "page_count": len(pages),
                 "size_mb": round(len(data) / 2**20, 2),
+                "render_version": RENDER_VERSION,
                 "docs": [
                     {
                         "start_page": start,

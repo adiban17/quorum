@@ -5,6 +5,7 @@ Reads manifest.jsonl (through quorum.eval.dataset_stats.load_manifest); that is 
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 from collections.abc import Callable
@@ -17,11 +18,13 @@ from quorum.config import Settings
 from quorum.eval.dataset_stats import load_manifest
 from quorum.fileio import write_atomic
 from quorum.pdfutils.pages import PageFeatures, extract_page_features
+from quorum.simulator.files import DatasetError
+from quorum.simulator.render import RENDER_VERSION
 from quorum.split.base import Range
 
 logger = logging.getLogger(__name__)
 
-FEATURES_VERSION = 2  # 2: footer number only from the lowest row in the bottom 10%
+FEATURES_VERSION = 3  # 3: footer from the lowest row anywhere, with section prefixes
 PROGRESS_EVERY = 10
 
 ProgressFn = Callable[[int, int], None]  # (packets done, total)
@@ -46,8 +49,15 @@ class EvalPacket:
 def load_split_packets(settings: Settings, split: str | None) -> list[EvalPacket]:
     """Manifest entries of one split (train / test; None = every packet), sorted by packet_id.
     Raises DatasetError if the manifest is missing."""
+    entries = load_manifest(settings)
+    stale = [e["packet_id"] for e in entries if e["render_version"] != RENDER_VERSION]
+    if stale:
+        raise DatasetError(
+            f"{len(stale)} manifest packets were built from renders older than version {RENDER_VERSION} "
+            "(EDGAR wrapper line, a label leak); rebuild with: python -m quorum.cli build-dataset"
+        )
     packets = []
-    for entry in load_manifest(settings):
+    for entry in entries:
         if split is not None and entry["split"] != split:
             continue
         docs = sorted(entry["docs"], key=lambda d: d["start_page"])
@@ -66,14 +76,24 @@ def load_split_packets(settings: Settings, split: str | None) -> list[EvalPacket
     return sorted(packets, key=lambda p: p.packet_id)
 
 
-def cache_path(settings: Settings, sha256: str) -> Path:
-    return settings.paths.features_dir / f"{sha256}.joblib"
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def cache_path(settings: Settings, packet_id: str, pdf_sha256: str) -> Path:
+    """features_dir/<packet_id>_<sha256 of the PDF bytes>_v<FEATURES_VERSION>.joblib"""
+    return settings.paths.features_dir / f"{packet_id}_{pdf_sha256}_v{FEATURES_VERSION}.joblib"
 
 
 def cached_features(settings: Settings, packet: EvalPacket) -> list[PageFeatures]:
-    """Page features of the packet, from features_dir/<sha256>.joblib when it holds this FEATURES_VERSION,
-    else extracted from the PDF and cached (atomically)."""
-    path = cache_path(settings, packet.sha256)
+    """Page features of the packet. The cache key holds the packet_id, the sha256 of the PDF bytes on disk
+    (never the manifest's value, so a rebuilt or re-rendered packet always misses) and FEATURES_VERSION,
+    which is also checked inside the file. A miss extracts the features and caches them atomically."""
+    path = cache_path(settings, packet.packet_id, file_sha256(packet.path))
     if path.is_file():
         try:
             cached = joblib.load(path)
