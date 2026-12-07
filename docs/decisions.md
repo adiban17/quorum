@@ -262,23 +262,31 @@
   non-whitespace characters, "intentionally left blank", a top-3 line that is SIGNATURE(S). Neutral signals
   (pairwise features only): exhibit_header, exhibit_label_same. Page 0 is always a start. EDGAR wrapper lines
   are never a cue.
-- Exhibit labels (round 4, quorum.split.rules): parse_exhibit_label reads the first 3 non-empty lines and only
-  a short line (<= 40 chars) that starts with "Exhibit", so "as described in Exhibit 10.3" never counts (a
-  short title after the label is allowed). Labels: \d{1,3}([.-]\d{1,3}){0,3}, an optional letter, an optional
-  "(xx)" sub-label, or the same in parentheses: "Exhibit 10.14.6", "EXHIBIT 21", "Exhibit (10-22)",
-  "EXHIBIT (99-1)", "Exhibit 10(tt)". Normalised upper-case, "-" read as "." ("10-22" = "10.22"), outer
-  parentheses dropped, "10(tt)" = "10(TT)". The current label is compared with the most recent label on the
-  previous 3 pages (recent_labels), so one unlabelled page inside a running-header exhibit (X, none, X) does not
-  make the next page look new: exhibit_header = a label is present; exhibit_label_same = it equals that recent
-  label; exhibit_label_changed = present and different or no recent label. Only exhibit_label_changed is a
-  start cue, so a running header ("Exhibit 19" on every page) never is. Two documents with the same label
-  back to back (company A's then company B's "Exhibit 31.1" certification in a bundle) still split through
-  their other cues (certification).
-  Evidence (diagnose-split --oof, round 3): running headers on every exhibit page in COP, INTC and NEE fired
+- Exhibit labels (rounds 4-5, quorum.split.rules): parse_exhibit_label reads the first 3 non-empty lines; a
+  line counts only if it starts with "Exhibit <label>" (any length since round 5), the label followed by the
+  end of the line, whitespace, ":", "-", an em dash or an en dash and then any title. So "as described in
+  Exhibit 10.3" never counts, nor do "Exhibit Index", "Exhibit Number", "Exhibit No." (no label) or
+  "Exhibit 10.3." (another character after the label). Labels: \d{1,3}([.-]\d{1,3}){0,3}, an optional letter,
+  an optional "(xx)" sub-label, or the same in parentheses: "Exhibit 10.14.6", "EXHIBIT 21", "Exhibit (10-22)",
+  "EXHIBIT (99-1)", "Exhibit 10(tt)", "Exhibit 10.3 Form of Shareholder Value Award ...", "Exhibit 21 - MERCK
+  & CO., INC. SUBSIDIARIES". Normalised upper-case, "-" read as "." ("10-22" = "10.22"), outer parentheses
+  dropped, "10(tt)" = "10(TT)". XBRL exhibits (101, 104 and any 101.x / 104.x) give no label (the next top
+  line is tried), so "Exhibit 101:" on a 10-K's last pages never fires. A page whose top lines say "Exhibit
+  Index" / "Index to Exhibits" gives no label: it lists labels, and without this rule (once the length limit
+  went) its "Exhibit 21.1 Subsidiaries ..." row made the real EX-21.1 page right after it look like the same
+  label. The current label is compared with the most recent label on the previous 3 pages (recent_labels), so
+  one unlabelled page inside a running-header exhibit (X, none, X) does not make the next page look new:
+  exhibit_header = a label is present; exhibit_label_same = it equals that recent label;
+  exhibit_label_changed = present and different or no recent label. Only exhibit_label_changed is a start cue,
+  so a running header ("Exhibit 19" on every page) never is. Two documents with the same label back to back
+  (company A's then company B's "Exhibit 31.1" certification in a bundle) still split through their other
+  cues (certification).
+  Evidence (diagnose-split --oof). Round 3: running headers on every exhibit page in COP, INTC and NEE fired
   exhibit_header on every page (many rules false starts, pairwise p 0.5-0.9); P&G "Exhibit (10-22)",
   "EXHIBIT (21)", "Exhibit (4-13)", "EXHIBIT (99-1)" and NEE "Exhibit 10(tt)" were not recognised (31 missed
   starts in two P&G packets, p near 0); "Exhibit 31.2" right after 31.1 was missed (p 0.46 vs threshold 0.47).
-  Round-4 numbers go under splitter results.
+  Round 4: long label lines (LLY, MRK titles after the label) were rejected by the 40-character limit, and XBRL
+  "Exhibit 101:" pages at the end of 10-Ks fired as exhibit starts.
 - Pairwise features (quorum.split.pairwise, for page i and page i-1): BASE_FEATURES = every rules signal of
   page i (0/1), tf-idf cosine with the previous page (rows are L2-normalised, so the dot product),
   footer_continues and footer_breaks (footer_step; both 0 when either footer is unknown or the sections differ,
@@ -287,10 +295,10 @@
   CONTEXT_FEATURES = prev_rules_start and next_rules_start (the rules' start decision for pages i-1 and i+1;
   page 0 counts as a start, past the end as 0). A Variant picks BASE_FEATURES minus drop, plus the context
   features if context, and balanced (class-balanced sample_weight, n / (2 * class count)).
-- Splitter model: models_dir/splitter.joblib is bundle version 4 (3: footer_continues / footer_breaks and the
-  new footer rule; 4: exhibit labels), a dict {version, variant, feature_names, vectorizer (None when
-  tfidf_cosine is not used), model, threshold, veto_threshold, strong_threshold, validation (OOF metrics and
-  recommended method), trained_at}, written atomically. load_bundle raises FileNotFoundError, or
+- Splitter model: models_dir/splitter.joblib is bundle version 5 (3: footer_continues / footer_breaks and the
+  new footer rule; 4: exhibit labels; 5: label edge cases), a dict {version, variant, feature_names, vectorizer
+  (None when tfidf_cosine is not used), model, threshold, veto_threshold, strong_threshold, validation (OOF
+  metrics and recommended method), trained_at}, written atomically. load_bundle raises FileNotFoundError, or
   SplitterModelError for an unreadable file, any other version (older bundles fall back to rules with one
   warning through get_splitter), unknown feature names, or tfidf_cosine without a vectoriser. Page i starts a
   document for pairwise when predict_proba >= threshold. train-splitter also writes
@@ -306,8 +314,8 @@
   {"starts": [window-local page numbers]}; a window that raises or answers in another shape uses the rules
   starts for its own pages with a WARNING.
 - Feature cache: features_dir/<packet_id>_<sha256 of the PDF bytes on disk>_v<FEATURES_VERSION>.joblib =
-  {version, pages}, FEATURES_VERSION 4 (3: the footer rule; 4: bumped with the exhibit-label round, which
-  changes no PageFeatures field, as a clean reset). The sha256 is computed from the file, never taken from the
+  {version, pages}, FEATURES_VERSION 5 (3: the footer rule; 4 and 5: bumped with the exhibit-label rounds, which
+  change no PageFeatures field, as clean resets). The sha256 is computed from the file, never taken from the
   manifest, so a rebuilt or re-rendered packet always misses; another version inside the file or an unreadable
   file is recomputed and rewritten atomically. Only quorum.eval uses it; split_packet always extracts features.
 - train-splitter validation: grouped 5-fold (split.cv_folds) by company, stratified by sector from
@@ -383,12 +391,18 @@
   footers the old parser could not read, so a missing footer looked like a page-number break). Round-2
   ablation per variant: not recorded (superseded by round 3). Round 3 (re-rendered, rebuilt; 224 packets,
   34,389 packet pages): OOF F1 rules 0.840, pairwise 0.899, hybrid 0.900; variant b_context chosen, every
-  variant within 0.02 of the others. Round-3 test numbers are not recorded here. Round 4: <to fill after real
-  run>.
+  variant within 0.02 of the others. Round-3 test numbers are not recorded here. Round 4 (exhibit labels): OOF
+  F1 rules 0.911, pairwise 0.965 (P 0.985, R 0.946), hybrid 0.960; variant c_balanced chosen; singles exact
+  match 1.000. Round 5 OOF: <to fill after real run>. Test (evaluated once, after round 5): <to fill after
+  real run>.
+- Splitter frozen after round 5: no further splitter changes from OOF diagnosis (features, rules, variants,
+  thresholds or method). The round-5 retrain is final; the test set is then evaluated once with eval-split and
+  that result is reported as it is, with no change made in response to it.
 - Singles have no boundaries, so their boundary precision / recall / F1 is degenerate (1.0 when nothing is
   predicted, 0.0 for any false start); exact match is the number reported for them.
-- Known limitation: COP's exhibit first pages are logo-only images with no text label, so no exhibit-label cue
-  can fire there; those starts rely on the other cues or the pairwise model.
+- Known limitations of the frozen splitter: exhibits with no text label on their first page (MRK award terms,
+  NVDA grant notices, COP's logo-only exhibit first pages), where only the other cues or the pairwise model can
+  find the start; and INTC's non-standard 10-K layout.
 - Test-set disclosure: test packets were diagnosed once in round 2 (diagnose-split on pkt_0092, 0093, 0112,
   0113, 0114); in round 3 MA/NKE test pages were counted once to compare footer rules, and an earlier
   25-packet comparison sampled FULL packets from both splits. The footer rule was then justified again on

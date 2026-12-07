@@ -22,8 +22,8 @@ from quorum.split.base import normalise_starts
 from quorum.split.rules import PREV_PAGE_LABEL, SIGNAL_NAMES, is_start, page_signals, recent_labels
 
 MODEL_FILENAME = "splitter.joblib"
-# 2: variants, context, hybrid; 3: footer_continues / footer_breaks; 4: exhibit labels (changed / same)
-MODEL_VERSION = 4
+# 2: variants, context, hybrid; 3: footer_continues / footer_breaks; 4: exhibit labels; 5: label edge cases
+MODEL_VERSION = 5
 
 EXTRA_FEATURES = (
     "tfidf_cosine",

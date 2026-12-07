@@ -158,7 +158,6 @@ def test_parse_exhibit_label(line: str, label: str) -> None:
     "lines",
     [
         ["as described in Exhibit 10.3", FILLER],  # a sentence mention
-        ["Exhibit 10.3 to the Credit Agreement dated as of May 1, 2024", FILLER],  # over 40 characters
         ["EXHIBIT INDEX", FILLER],
         ["Exhibits and Financial Statement Schedules", FILLER],
         [FILLER, FILLER, FILLER, "EXHIBIT 21"],  # below the top 3 lines
@@ -223,3 +222,79 @@ def test_same_label_from_two_companies_still_splits_on_certification(tmp_path: P
     assert signals["exhibit_label_same"] and not signals["exhibit_label_changed"]
     assert signals["certification"]
     assert RulesSplitter().predict_starts(pages) == [0, 2]
+
+
+# --------------------------------------------------------------------------- round 5: label edge cases
+
+
+@pytest.mark.parametrize(
+    ("line", "label"),
+    [
+        ("Exhibit 10.3 Form of Shareholder Value Award under the 2002 Lilly Stock Plan", "10.3"),
+        ("Exhibit 21 \u2014 List of Subsidiaries & Affiliates", "21"),
+        ("Exhibit 21 - MERCK & CO., INC. SUBSIDIARIES", "21"),
+        (
+            (
+                "EXHIBIT 31.1 Rule 13a-14(a) Certification of David Ricks, Chair, President, "
+                "and Chief Executive Officer"
+            ),
+            "31.1",
+        ),
+        ("Exhibit 10.3 to the Credit Agreement dated as of May 1, 2024", "10.3"),  # rejected in round 4
+        ("Exhibit 21: Subsidiaries", "21"),
+        ("Exhibit 21\u2013Subsidiaries", "21"),
+        ("Exhibit 21\u2014Subsidiaries", "21"),
+        ("Exhibit 21-MERCK", "21"),
+        ("Exhibit (10-22): Amendment", "10.22"),
+    ],
+)
+def test_long_label_lines_parse(line: str, label: str) -> None:
+    assert parse_exhibit_label([line, FILLER]) == label
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "as described in Exhibit 10.3",
+        "Exhibit Index",
+        "Exhibit Number",
+        "Exhibit No.",
+        "Exhibit No. 21",
+        "Exhibit 10.3.",
+        "Exhibit 10.3a1",
+    ],
+)
+def test_label_line_rejections(line: str) -> None:
+    assert parse_exhibit_label([line, FILLER]) is None
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Exhibit 101",
+        "Exhibit 101:",
+        "Exhibit 101.INS",
+        "Exhibit 104 Cover Page",
+        "EXHIBIT 101.1",
+        "Exhibit 104.2",
+    ],
+)
+def test_xbrl_exhibits_give_no_label(line: str) -> None:
+    assert parse_exhibit_label([line, FILLER]) is None
+
+
+def test_xbrl_line_falls_through_to_a_real_label() -> None:
+    assert parse_exhibit_label(["Exhibit 101: Interactive Data Files", "Exhibit 21", FILLER]) == "21"
+
+
+def test_xbrl_page_is_not_a_start() -> None:
+    signals = page_signals(page("Exhibit 101: Interactive Data Files", FILLER), page("Body text", FILLER))
+    assert not signals["exhibit_header"] and not signals["exhibit_label_changed"]
+    assert not is_start(signals)
+
+
+def test_exhibit_index_page_gives_no_label() -> None:
+    index = page("EXHIBIT INDEX", "Exhibit 21.1 Subsidiaries of the registrant", FILLER)
+    exhibit = page("EXHIBIT 21.1", "SUBSIDIARIES", FILLER)
+    assert parse_exhibit_label(index.top_lines) is None
+    assert RulesSplitter().predict_starts([page("Body text", FILLER), index, exhibit]) == [0, 2]

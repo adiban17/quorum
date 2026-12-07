@@ -9,7 +9,6 @@ from quorum.pdfutils.pages import PageFeatures, footer_step
 from quorum.split.base import normalise_starts
 
 HEADER_LINES = 3  # exhibit headers and signature titles must be this close to the top
-MAX_LABEL_LINE = 40  # an exhibit header line is essentially just the label
 LABEL_LOOKBACK = 3  # a page's label is compared with the most recent label on this many previous pages
 COVER_LINES = 15
 BLANK_CHARS = 30  # fewer non-whitespace characters than this = blank page
@@ -19,9 +18,14 @@ NEGATIVE_SIGNALS = ("exhibit_index", "blank", "intentionally_blank", "signature_
 NEUTRAL_SIGNALS = ("exhibit_header", "exhibit_label_same")  # features only: neither a cue nor a veto
 SIGNAL_NAMES = POSITIVE_SIGNALS + NEGATIVE_SIGNALS + NEUTRAL_SIGNALS
 
-# "Exhibit 10.14.6", "EXHIBIT 21", "Exhibit 10.2A", "Exhibit 10(tt)", "Exhibit (10-22)", "EXHIBIT (21)"
+# "Exhibit 10.14.6", "EXHIBIT 21", "Exhibit 10.2A", "Exhibit 10(tt)", "Exhibit (10-22)", "EXHIBIT (21)", each
+# followed by the end of the line, whitespace, ":", "-", em dash or en dash and then any title.
 _LABEL = r"\d{1,3}(?:[.-]\d{1,3}){0,3}[A-Z]?(?:\([A-Z0-9]{1,4}\))?"
-_EXHIBIT_LABEL = re.compile(rf"^EXHIBIT\s+(?:({_LABEL})|\(({_LABEL})\))(?![\w.(-])", re.IGNORECASE)
+_EXHIBIT_LABEL = re.compile(
+    rf"^EXHIBIT\s+(?:({_LABEL})|\(({_LABEL})\))(?=$|[\s:\-\u2014\u2013])", re.IGNORECASE
+)
+XBRL_EXHIBITS = frozenset({"101", "104"})  # interactive data / cover page: never a document start
+_LEADING_NUMBER = re.compile(r"\d+")
 _EXHIBIT_INDEX = re.compile(r"EXHIBIT\s+INDEX|INDEX\s+TO\s+EXHIBITS", re.IGNORECASE)
 _SEC = re.compile(r"SECURITIES\s+AND\s+EXCHANGE\s+COMMISSION", re.IGNORECASE)
 _FORM = re.compile(r"\bFORM\s+(10-K|10-Q|8-K)\b", re.IGNORECASE)
@@ -42,16 +46,22 @@ def _first_lines(page: PageFeatures, count: int) -> list[str]:
 def parse_exhibit_label(top_lines: Sequence[str]) -> str | None:
     """The exhibit label printed in the first HEADER_LINES lines, normalised, else None.
 
-    Only a short line (<= MAX_LABEL_LINE chars) that starts with "Exhibit" counts, so a sentence such as
-    "as described in Exhibit 10.3" never does. Normalised: upper-cased, "-" read as "." ("10-22" and "10.22"
-    are both "10.22"), outer parentheses dropped ("(21)" is "21"); "10(tt)" is "10(TT)"."""
+    Only a line that starts with "Exhibit <label>" counts, whatever its length, so a sentence such as
+    "as described in Exhibit 10.3" never does; "Exhibit Index", "Exhibit No." and the like have no label.
+    XBRL exhibits (101, 104 and any 101.x / 104.x) give no label, and the next line is tried. An exhibit index
+    page (its top lines say "Exhibit Index" / "Index to Exhibits") gives no label: it lists them. Normalised:
+    upper-cased, "-" read as "." ("10-22" and "10.22" are both "10.22"), outer parentheses dropped ("(21)" is
+    "21"); "10(tt)" is "10(TT)"."""
+    if any(_EXHIBIT_INDEX.search(line) for line in top_lines):
+        return None  # an exhibit index lists labels; it is no exhibit's header
     for line in top_lines[:HEADER_LINES]:
-        text = " ".join(line.split())
-        if len(text) > MAX_LABEL_LINE:
+        match = _EXHIBIT_LABEL.match(" ".join(line.split()))
+        if not match:
             continue
-        match = _EXHIBIT_LABEL.match(text)
-        if match:
-            return (match.group(1) or match.group(2)).upper().replace("-", ".")
+        label = (match.group(1) or match.group(2)).upper().replace("-", ".")
+        if _LEADING_NUMBER.match(label).group() in XBRL_EXHIBITS:  # type: ignore[union-attr]
+            continue
+        return label
     return None
 
 
