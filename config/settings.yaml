@@ -5,6 +5,7 @@ paths:
   sec_cache_dir: data/sec_cache
   companies_csv: config/companies.csv
   field_concepts: config/field_concepts.yaml
+  logs_dir: logs
 
 sec:
   max_requests_per_second: 5      # SEC limit is 10; we stay well under

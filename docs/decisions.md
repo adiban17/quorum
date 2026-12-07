@@ -37,3 +37,12 @@
 - sync_facts safety: the company's xbrl_facts are deleted and re-inserted (plain INSERT, chunks of 500) only
   after the response is fetched and parses to at least one row. Zero rows logs a WARNING and returns
   facts_written=0 with existing rows kept; a failed fetch raises before anything is deleted.
+- Logging: setup_logging writes INFO+ from everything to a rotating logs/quorum.log (5 MB x 5,
+  settings.paths.logs_dir), including every SEC GET. The console shows INFO only from quorum.cli (progress
+  and summary) plus WARNING+ from everything else. Calling it again replaces its own handlers.
+- sec-sync transactions: load_registry + mark_universe commit together first; then per company,
+  sync_submissions and sync_facts each run in their own transaction and both always run. Any Exception in a
+  step is logged with traceback, recorded as (ticker, step, message) and the run continues; Ctrl-C stops it.
+- sec-sync --only TICKER...: still refreshes the registry and universe; tickers outside the universe are an
+  error before any company is synced. The summary always counts over the whole universe in the database.
+- CLI exit codes: 0 all companies synced, 1 at least one company step failed, 2 config or universe error.

@@ -36,21 +36,26 @@ def companyfacts_url(cik: int | str) -> str:
     return f"{COMPANYFACTS_BASE}CIK{pad_cik(cik)}.json"
 
 
-def load_field_concepts(path: Path) -> frozenset[str]:
-    """Return every XBRL concept named under fields.<name>.concepts in field_concepts.yaml."""
+def load_field_concept_map(path: Path) -> dict[str, list[str]]:
+    """Return {field: [concepts in priority order]} from field_concepts.yaml."""
     if not path.is_file():
         raise ConfigError(f"Field concepts file not found: {path}")
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     fields = data.get("fields") if isinstance(data, dict) else None
     if not isinstance(fields, dict) or not fields:
         raise ConfigError(f"{path} must have a non-empty 'fields' mapping")
-    concepts: set[str] = set()
+    result: dict[str, list[str]] = {}
     for name, spec in fields.items():
         names = spec.get("concepts") if isinstance(spec, dict) else None
         if not isinstance(names, list) or not names or not all(isinstance(c, str) and c for c in names):
             raise ConfigError(f"{path}: field {name!r} needs a non-empty 'concepts' list of strings")
-        concepts.update(names)
-    return frozenset(concepts)
+        result[name] = list(names)
+    return result
+
+
+def load_field_concepts(path: Path) -> frozenset[str]:
+    """Return every XBRL concept named under fields.<name>.concepts in field_concepts.yaml."""
+    return frozenset(c for concepts in load_field_concept_map(path).values() for c in concepts)
 
 
 def _optional_date(value: str | None) -> date | None:

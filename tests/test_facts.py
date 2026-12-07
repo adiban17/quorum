@@ -14,7 +14,13 @@ from conftest import FIXTURES, RoutedGet
 from quorum.config import PROJECT_ROOT, ConfigError
 from quorum.db.models import XbrlFact
 from quorum.sec.client import SecClient, SecHttpError
-from quorum.sec.facts import companyfacts_url, load_field_concepts, parse_company_facts, sync_facts
+from quorum.sec.facts import (
+    companyfacts_url,
+    load_field_concept_map,
+    load_field_concepts,
+    parse_company_facts,
+    sync_facts,
+)
 
 AAPL = "0000320193"
 OTHER = "0000789019"
@@ -184,3 +190,18 @@ def test_sync_fetch_failure_keeps_existing_rows(
 
     assert _count(db_session, AAPL) == 1
     assert routed_get.calls == [companyfacts_url(AAPL)]
+
+
+def test_load_field_concept_map_keeps_fields_and_order() -> None:
+    fields = load_field_concept_map(PROJECT_ROOT / "config" / "field_concepts.yaml")
+
+    assert list(fields) == [
+        "revenue",
+        "net_income",
+        "eps_diluted",
+        "total_assets",
+        "cash_and_equivalents",
+        "operating_cash_flow",
+    ]
+    assert fields["revenue"][0] == "Revenues"
+    assert fields["total_assets"] == ["Assets"]
