@@ -19,6 +19,7 @@ cp .env.example .env   # then fill in real values
 | SEC sync | `python -m quorum.cli sec-sync` |
 | Build dataset | `python -m quorum.cli build-dataset` |
 | Send demo emails | `python -m quorum.cli send-emails --n 5 --mode eml --split test` |
+| Ingest | `python -m quorum.cli ingest --source eml` (or `--source imap [--since-days N]`) |
 | Worker | `python -m quorum.cli worker --source eml --interval 20` |
 | Evaluate | `python -m quorum.cli eval` |
 | UI | `streamlit run app/streamlit_app.py` |

@@ -125,3 +125,47 @@
 - build-dataset --only applies to download and render; the packets step always rebuilds from everything.
   Exit codes: 2 for ConfigError / UniverseError / DatasetError (an earlier step's output is missing),
   1 for download failures, failed renders, manifest problems or an SMTP error, otherwise 0.
+- Stored file paths: every path written to the database is a POSIX string relative to settings.paths.data_dir
+  (e.g. inbox/12/1_scan0001.pdf). quorum.paths.to_data_rel writes them and resolve_data_path opens them; it
+  raises DataPathError for an absolute value or one that resolves outside data_dir. Every phase (ingest now,
+  split later, the UI's demo seed) uses these two helpers. paths.inbox_dir must be inside data_dir (else
+  ConfigError). write_atomic lives in quorum.fileio, shared by the simulator and the pipeline.
+- Mail sources (quorum.ingest.sources): RawEmail(uid, raw, source); the MailSource protocol (not named
+  EmailSource, which is the status enum) has fetch_new(known=None) and mark_done(raw_email), called only after
+  the email's transaction commits. ImapSource logs in with MAIL_USER / MAIL_APP_PASSWORD (never logged), selects
+  '"' + mail_label + '"' read-only, runs UID SEARCH SINCE <today - since_days> (DD-Mon-YYYY, English months;
+  ingest --since-days overrides), and only ever fetches with BODY.PEEK, so nothing is marked read. When known
+  is given, each UID first gets BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)] and is skipped if known(message_id);
+  only the rest (and any email without a Message-ID header) get BODY.PEEK[]. run_ingest passes a known() that
+  checks the emails table. ImapSource.mark_done does nothing. EmlFolderSource ignores known, reads sorted *.eml
+  in eml_outbox_dir and mark_done moves the file into eml_outbox_dir/done/.
+- ingest_email: parsed with email.policy.default. Message-ID is the stripped header, else
+  "<sha256(raw)@quorum.local>"; an existing Message-ID skips the whole email (duplicate; mark_done still
+  runs). received_at is the Date header (naive = UTC), else now UTC; missing sender/subject are "". The raw
+  bytes go to inbox_dir/<email_id>/raw.eml and each saved file to inbox_dir/<email_id>/<n>_<name>, n counting
+  every saved file of the email (zip members included), all written atomically. Filenames: basename after
+  / and \, only letters, digits, space, . _ -, stripped of outer spaces and dots, at most 150 characters
+  (extension kept), empty = "attachment".
+- One email = one transaction. Any exception rolls back that email only, removes its inbox_dir/<email_id>
+  folder, is recorded as (uid, message) and the run continues; the source file is not marked done. A folder
+  already present for a new email id (SQLite reuses a rolled-back rowid) is removed first. A mark_done error
+  is only a WARNING (the next run sees a duplicate and retries it).
+- File dedupe: an attachment whose sha256 is already in attachments (earlier files of the same email
+  included) is skipped and not written to disk. A duplicate zip is skipped whole, members included.
+- Zips are detected by the PK\x03\x04 magic, never the extension, and stored as an attachment with
+  is_pdf False. A zip is rejected (row kept, no members used, WARNING) if it cannot be opened, has more than
+  ingest.max_zip_files entries, or its declared uncompressed sizes add up to more than ingest.max_zip_mb MiB
+  (zipfile never returns more than the declared size; a member whose data does not match fails its CRC and is
+  skipped). Directories are skipped; names with a '..' part or absolute names (/, \, drive letter) and
+  unreadable members (encrypted, bad CRC) are skipped with a warning. Members passing the PDF check become
+  attachments with from_zip True and mime application/pdf; other members are ignored; no nested zips.
+- PDFs: an attachment is a PDF when b"%PDF-" is in its first 1024 bytes, whatever its name. Each PDF gets a
+  packet whose path is the attachment's path. Opened with PyMuPDF: needing a password -> FAILED "encrypted PDF
+  (password required)"; an open error -> FAILED "unreadable PDF: <type>: <message>"; 0 pages -> FAILED
+  "PDF has no pages"; more than ingest.max_pdf_pages -> FAILED "PDF has N pages, over the limit of
+  max_pdf_pages=M"; otherwise RECEIVED. page_count is 0 when unknown. PDFs with only an owner password open
+  and are accepted. Non-PDF files (png, txt, docx...) get an attachment row and no packet.
+- ingest exit codes: 0 when every email was ingested or skipped as a duplicate (FAILED packets and rejected
+  zips are recorded data, not run failures); 1 when an email failed and was rolled back or the IMAP source
+  failed (SourceError); 2 for ConfigError (missing IMAP_HOST / MAIL_USER / MAIL_APP_PASSWORD, inbox_dir
+  outside data_dir).

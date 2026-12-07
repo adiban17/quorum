@@ -24,7 +24,8 @@ from typing import Any
 import pymupdf
 
 from quorum.config import ConfigError, Settings
-from quorum.simulator.files import DatasetError, Row, append_jsonl, read_jsonl, require_jsonl, write_atomic
+from quorum.fileio import write_atomic
+from quorum.simulator.files import DatasetError, Row, append_jsonl, read_jsonl, require_jsonl
 from quorum.simulator.packets import PACKET_FIELDS, packets_index_path
 
 logger = logging.getLogger(__name__)

@@ -35,6 +35,7 @@ class PathsSettings(BaseModel):
     pdf_dir: Path = Path("data/pdf")
     packets_dir: Path = Path("data/packets")
     eml_outbox_dir: Path = Path("data/eml_outbox")
+    inbox_dir: Path = Path("data/inbox")
 
     def resolved_against(self, root: Path) -> PathsSettings:
         """Return a copy with every relative path made absolute under root."""
@@ -95,6 +96,13 @@ class MailSettings(BaseModel):
     noise: MailNoise = Field(default_factory=MailNoise)
 
 
+class IngestSettings(BaseModel):
+    since_days: int = Field(14, ge=0)  # IMAP: UID SEARCH SINCE today - since_days
+    max_zip_files: int = Field(50, ge=1)  # zip entries (directories included)
+    max_zip_mb: float = Field(200, gt=0)  # total uncompressed size, MiB
+    max_pdf_pages: int = Field(400, ge=1)
+
+
 class Settings(BaseSettings):
     """Secrets come from .env (or the environment); structure comes from settings.yaml."""
 
@@ -118,6 +126,7 @@ class Settings(BaseSettings):
     sec: SecSettings
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)
     mail: MailSettings = Field(default_factory=MailSettings)
+    ingest: IngestSettings = Field(default_factory=IngestSettings)
 
     @field_validator("sec_user_agent")
     @classmethod
