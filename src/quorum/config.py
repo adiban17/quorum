@@ -39,6 +39,8 @@ class PathsSettings(BaseModel):
     processed_dir: Path = Path("data/processed")
     models_dir: Path = Path("models")
     features_dir: Path = Path("data/features")
+    sector_map: Path = Path("config/sector_map.csv")
+    analysts_csv: Path = Path("config/analysts.csv")
 
     def resolved_against(self, root: Path) -> PathsSettings:
         """Return a copy with every relative path made absolute under root."""
@@ -114,6 +116,26 @@ class SplitSettings(BaseModel):
     cv_folds: int = Field(5, ge=2)  # grouped (company) folds for out-of-fold validation in train-splitter
 
 
+class ReconcileSettings(BaseModel):
+    match_threshold: float = Field(92, ge=0, le=100)  # rapidfuzz token_sort_ratio, 0-100
+    review_threshold: float = Field(80, ge=0, le=100)
+    report_date_tolerance_days: int = Field(3, ge=0)
+    money_rel_tol: float = Field(0.005, ge=0)
+    eps_abs_tol: float = Field(0.01, ge=0)
+    verified_min_matches: int = Field(5, ge=1)
+    doc_conf_review: float = Field(0.6, ge=0, le=1)
+    annual_min_days: int = Field(330, ge=1)
+    annual_max_days: int = Field(380, ge=1)
+
+    @model_validator(mode="after")
+    def _check_ranges(self) -> ReconcileSettings:
+        if self.review_threshold > self.match_threshold:
+            raise ValueError("reconcile.review_threshold must not exceed match_threshold")
+        if self.annual_min_days > self.annual_max_days:
+            raise ValueError("reconcile.annual_min_days must not exceed annual_max_days")
+        return self
+
+
 class Settings(BaseSettings):
     """Secrets come from .env (or the environment); structure comes from settings.yaml."""
 
@@ -139,6 +161,7 @@ class Settings(BaseSettings):
     mail: MailSettings = Field(default_factory=MailSettings)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
     split: SplitSettings = Field(default_factory=SplitSettings)
+    reconcile: ReconcileSettings = Field(default_factory=ReconcileSettings)
 
     @field_validator("sec_user_agent")
     @classmethod
