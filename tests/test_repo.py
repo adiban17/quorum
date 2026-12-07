@@ -10,7 +10,7 @@ from sqlalchemy import Engine, event, func, select
 from sqlalchemy.orm import Session
 
 from quorum.db.models import Company
-from quorum.db.repo import UPSERT_CHUNK_SIZE, chunked, upsert_rows
+from quorum.db.repo import UPSERT_CHUNK_SIZE, chunked, insert_rows, upsert_rows
 
 
 def test_chunked_splits_into_slices() -> None:
@@ -80,4 +80,18 @@ def test_upsert_leaves_columns_not_listed(db_session: Session) -> None:
 def test_upsert_empty_rows_is_a_no_op(db_session: Session, db_engine: Engine) -> None:
     inserts = _count_inserts(db_engine)
     assert upsert_rows(db_session, Company, [], ["cik"], ["name"]) == 0
+    assert inserts == []
+
+
+def test_insert_rows_in_chunks(db_session: Session, db_engine: Engine) -> None:
+    inserts = _count_inserts(db_engine)
+
+    assert insert_rows(db_session, Company, _companies(1200)) == 1200
+    assert len(inserts) == 3
+    assert db_session.scalar(select(func.count()).select_from(Company)) == 1200
+
+
+def test_insert_rows_empty_is_a_no_op(db_session: Session, db_engine: Engine) -> None:
+    inserts = _count_inserts(db_engine)
+    assert insert_rows(db_session, Company, []) == 0
     assert inserts == []

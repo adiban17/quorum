@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, TypeVar
 
+from sqlalchemy import insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -43,4 +44,19 @@ def upsert_rows(
             set_={col: stmt.excluded[col] for col in update_cols},
         )
         session.execute(stmt)
+    return len(rows)
+
+
+def insert_rows(
+    session: Session,
+    model: type[Base],
+    rows: Sequence[Mapping[str, Any]],
+    chunk_size: int = UPSERT_CHUNK_SIZE,
+) -> int:
+    """Plain INSERT of rows into model's table, chunk_size rows per statement.
+
+    Every row must have the same keys. Does not commit. Returns the number of rows sent.
+    """
+    for chunk in chunked(rows, chunk_size):
+        session.execute(insert(model).values(list(chunk)))
     return len(rows)

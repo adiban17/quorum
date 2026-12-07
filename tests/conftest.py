@@ -10,7 +10,7 @@ import requests
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session
 
-from quorum.config import Settings, get_settings
+from quorum.config import PROJECT_ROOT, Settings, get_settings
 from quorum.db.session import get_engine, get_session, init_db, make_engine
 from quorum.sec.client import RateLimiter, SecClient
 
@@ -47,7 +47,12 @@ def sec_settings(tmp_path: Path) -> Settings:
     return Settings(
         sec_user_agent="Test User test@example.com",
         project_root=tmp_path,
-        paths={"data_dir": "data", "db_path": "data/quorum.db", "sec_cache_dir": "data/sec_cache"},
+        paths={
+            "data_dir": "data",
+            "db_path": "data/quorum.db",
+            "sec_cache_dir": "data/sec_cache",
+            "field_concepts": PROJECT_ROOT / "config" / "field_concepts.yaml",
+        },
         sec={
             "max_requests_per_second": 5,
             "timeout_seconds": 30,

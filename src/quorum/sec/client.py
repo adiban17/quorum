@@ -58,6 +58,12 @@ def acc_nodash(accession: str) -> str:
     return text
 
 
+def acc_dashed(accession: str) -> str:
+    """Return an accession number in dashed form ("000032019324000123" -> "0000320193-24-000123")."""
+    digits = acc_nodash(accession)
+    return f"{digits[:10]}-{digits[10:12]}-{digits[12:]}"
+
+
 # --------------------------------------------------------------------------- errors
 
 

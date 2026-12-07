@@ -27,6 +27,7 @@ class PathsSettings(BaseModel):
     db_path: Path
     sec_cache_dir: Path
     companies_csv: Path = Path("config/companies.csv")
+    field_concepts: Path = Path("config/field_concepts.yaml")
 
     def resolved_against(self, root: Path) -> PathsSettings:
         """Return a copy with every relative path made absolute under root."""

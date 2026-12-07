@@ -26,3 +26,14 @@
 - Submissions overflow: if filings.recent has fewer than 2 10-Ks or fewer than 2 10-Qs (exact forms,
   counted before the keep_forms filter), fetch filings.files pages in order until both counts reach 3 or the
   pages run out. Empty reportDate / sic / sicDescription / fiscalYearEnd become NULL.
+- Filing document index: list_documents reads <accession>-index-headers.html (kind=archive). The page holds
+  HTML-escaped SGML, so parse_index_headers runs html.unescape, then regex over each <DOCUMENT> block, only
+  the part before <TEXT> (the hrefs there can differ from FILENAME). Every value is stripped (trailing spaces,
+  \r) and TYPE is upper-cased; missing DESCRIPTION or non-numeric SEQUENCE become None; blocks without TYPE
+  or FILENAME are skipped with a warning; a page with no <DOCUMENT> blocks raises FilingIndexError.
+- XBRL facts scope: only facts.us-gaap concepts listed in config/field_concepts.yaml
+  (settings.paths.field_concepts), every unit kept (per-field unit filtering is Phase 6). Rows repeating the
+  unique key inside one companyfacts file are dropped, first wins.
+- sync_facts safety: the company's xbrl_facts are deleted and re-inserted (plain INSERT, chunks of 500) only
+  after the response is fetched and parses to at least one row. Zero rows logs a WARNING and returns
+  facts_written=0 with existing rows kept; a failed fetch raises before anything is deleted.
