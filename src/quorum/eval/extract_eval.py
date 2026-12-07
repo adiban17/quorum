@@ -136,7 +136,7 @@ def evaluate_extract(
     docs = tenk_documents(load_manifest(settings), split)
     labels: Labels = {}
     if split == SPLIT_TEST and labels_path(settings).is_file():
-        labels, _tickers, _errors = load_labels(labels_path(settings))
+        labels = load_labels(labels_path(settings)).labels
 
     tolerance = settings.reconcile.report_date_tolerance_days
     statuses = [s.value for s in FieldCheckStatus]

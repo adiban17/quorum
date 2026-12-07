@@ -260,8 +260,9 @@
   (extraction) while Phase 5 Part A (document classifier) waits for Phase 4 (splitter). Extraction is 10-K only.
 - Statement-page labels: data/labels/statement_pages.csv (ticker, accession, statement, pages) holds hand labels
   for all 20 test-split 10-Ks (10 test companies x 2; not 40, since only 20 exist). pages are 1-based within the
-  10-K main document ("45", "45;46" or "45-47"; empty = not in the document); statement is income / balance /
-  cash_flow (or the enum value). Patterns and synonyms are tuned on train 10-Ks only, from
+  10-K main document ("45", "45;46" or "45-47"; "none", "n/a" or "-" = the statement is not in the document;
+  empty = not labelled yet, listed as unlabelled_rows and not scored, never an error); statement is income /
+  balance / cash_flow (or the enum value). Extra columns (the template's pdf_path) are ignored. Patterns and synonyms are tuned on train 10-Ks only, from
   reports/extract_eval_train.json; never on the labelled test set.
 - find_statement_pages(pdf, first_page, last_page): pages are 1-based in the PDF given. A title counts only in the
   top 10 non-empty lines, on a line of <= 80 characters (whitespace collapsed) that does not end with a period.
@@ -339,3 +340,10 @@
 - CLI: extract-doc, eval-statement-pages, eval-extract and export-excel live in quorum/cli_extract.py (logger
   "quorum.cli") and are registered by cli.build_parser, so cli.py merges cleanly with Phase 4. extract-doc --pdf
   PATH --pages A-B needs no database; eval-extract and export-excel exit 2 when the database file is missing.
+- Labelling helpers (read-only on the dataset, built on eval/tenk_docs.list_tenks; each accession once, from its
+  first FULL packet): list-10ks --split train|test logs one line per 10-K with ticker, accession, report date,
+  the absolute path of the rendered 10-K PDF (rendered.jsonl main row, pdf_dir/<pdf_path>), its page count
+  ("missing" if absent) and packet id + page range. label-template writes
+  data/labels/statement_pages_template.csv (ticker, accession, statement, pages, pdf_path; INCOME, BALANCE,
+  CASH_FLOW rows per test-split 10-K, pages empty), atomically; it never writes statement_pages.csv and exits 1
+  if the template exists unless --force. The template is copied to statement_pages.csv once filled in.

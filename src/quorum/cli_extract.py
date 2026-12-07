@@ -1,4 +1,5 @@
-"""CLI commands for 10-K extraction (Phase 5B + 6): extract-doc, eval-statement-pages, eval-extract, export-excel.
+"""CLI commands for 10-K extraction (Phase 5B + 6): extract-doc, eval-statement-pages, eval-extract, export-excel,
+and the read-only labelling helpers list-10ks and label-template.
 
 Kept out of cli.py so the Phase 4 branch's cli.py changes merge cleanly; cli.build_parser registers them.
 Handlers log through the "quorum.cli" logger (see the CLI logger decision), the only INFO the console shows.
@@ -17,7 +18,12 @@ import pymupdf
 from quorum.config import Settings
 from quorum.db.session import get_engine, get_session
 from quorum.eval.extract_eval import evaluate_extract, format_extract_eval
-from quorum.eval.statement_pages_eval import evaluate_statement_pages, format_statement_pages_eval
+from quorum.eval.statement_pages_eval import (
+    evaluate_statement_pages,
+    format_statement_pages_eval,
+    write_label_template,
+)
+from quorum.eval.tenk_docs import TenkListing, list_tenks
 from quorum.export.excel import default_path, export_extractions
 from quorum.extract.llm import provider_for
 from quorum.extract.schema import ALL_FIELDS, DocumentExtraction
@@ -131,6 +137,34 @@ def _cmd_export_excel(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK
 
 
+def format_listing(listing: TenkListing) -> str:
+    doc = listing.doc
+    pdf = str(listing.pdf_path) if listing.pdf_path is not None else "(no rendered 10-K in rendered.jsonl)"
+    pages = listing.pdf_pages if listing.pdf_pages is not None else "missing"
+    return (
+        f"{doc.ticker:<6} {doc.accession}  {doc.report_date or '-':<10}  {pdf}  pages={pages}  "
+        f"{doc.packet_id} p{doc.start_page}-{doc.end_page}"
+    )
+
+
+def _cmd_list_10ks(args: argparse.Namespace, settings: Settings) -> int:
+    listings = list_tenks(settings, args.split)
+    for listing in listings:
+        logger.info(format_listing(listing))
+    logger.info("list-10ks: %d %s-split 10-Ks", len(listings), args.split)
+    return EXIT_OK
+
+
+def _cmd_label_template(args: argparse.Namespace, settings: Settings) -> int:
+    try:
+        path, rows = write_label_template(settings, force=args.force)
+    except FileExistsError as exc:
+        logger.error("label-template: %s", exc)
+        return EXIT_FAILURES
+    logger.info("label-template: %d rows (%d test 10-Ks) -> %s", rows, rows // 3, path)
+    return EXIT_OK
+
+
 def add_extraction_commands(commands: argparse._SubParsersAction) -> None:
     extract = commands.add_parser(
         "extract-doc", help="Dev helper: cover fields, statement pages and the 9 fields of one 10-K PDF."
@@ -150,6 +184,18 @@ def add_extraction_commands(commands: argparse._SubParsersAction) -> None:
     )
     evaluate.add_argument("--split", choices=(SPLIT_TRAIN, SPLIT_TEST), default=SPLIT_TRAIN)
     evaluate.set_defaults(handler=_cmd_eval_extract)
+
+    listing = commands.add_parser(
+        "list-10ks", help="List a split's 10-Ks with their rendered PDF, page count and packet range (read-only)."
+    )
+    listing.add_argument("--split", choices=(SPLIT_TRAIN, SPLIT_TEST), required=True)
+    listing.set_defaults(handler=_cmd_list_10ks)
+
+    template = commands.add_parser(
+        "label-template", help="Write data/labels/statement_pages_template.csv for the test-split 10-Ks."
+    )
+    template.add_argument("--force", action="store_true", help="Overwrite an existing template.")
+    template.set_defaults(handler=_cmd_label_template)
 
     excel = commands.add_parser("export-excel", help="Write reports/extractions.xlsx, one row per 10-K.")
     excel.add_argument("--out", help="Output path (default: reports/extractions.xlsx).")

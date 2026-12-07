@@ -1,14 +1,16 @@
 """Statement-page finder accuracy on the hand-labelled test-split 10-Ks.
 
-Labels: data/labels/statement_pages.csv with columns ticker, accession, statement, pages. pages are 1-based within
-the 10-K main document ("45", "45;46" or "45-46"; empty = the statement is not in the document). Labels exist only
-for the test split. Before a document is scored, its manifest page range must have as many pages as the rendered
+Labels: data/labels/statement_pages.csv with columns ticker, accession, statement, pages (other columns, such as
+the template's pdf_path, are ignored). pages are 1-based within the 10-K main document ("45", "45;46" or "45-46";
+"none" = the statement is not in the document; empty = not labelled yet, reported but not scored). Labels exist
+only for the test split. Before a document is scored, its manifest page range must have as many pages as the rendered
 10-K PDF the labels were read from; otherwise the labels would be on a different page basis.
 """
 
 from __future__ import annotations
 
 import csv
+import io
 import logging
 import re
 from collections.abc import Callable
@@ -22,15 +24,26 @@ from quorum.classify.page_classifier import find_statement_pages
 from quorum.config import Settings
 from quorum.db.status import Statement
 from quorum.eval.dataset_stats import load_manifest
-from quorum.eval.tenk_docs import TenkDoc, labels_path, reports_dir, tenk_documents, write_report
-from quorum.simulator.files import DatasetError, Row, read_jsonl
+from quorum.eval.tenk_docs import (
+    TenkDoc,
+    labels_path,
+    list_tenks,
+    rendered_main_pdfs,
+    reports_dir,
+    template_path,
+    tenk_documents,
+    write_report,
+)
+from quorum.fileio import write_atomic
+from quorum.simulator.files import DatasetError
 from quorum.simulator.packets import SPLIT_TEST
-from quorum.simulator.render import RENDER_FIELDS, STATUS_OK, rendered_path
 
 logger = logging.getLogger(__name__)
 
 REPORT_NAME = "statement_pages_eval.json"
 LABEL_COLUMNS = ("ticker", "accession", "statement", "pages")
+TEMPLATE_COLUMNS = (*LABEL_COLUMNS, "pdf_path")
+NOT_PRESENT = frozenset({"none", "n/a", "-"})  # pages value: the statement is not in this document
 STATEMENT_NAMES: dict[str, Statement] = {
     "income": Statement.INCOME,
     "income_statement": Statement.INCOME,
@@ -42,6 +55,14 @@ STATEMENT_NAMES: dict[str, Statement] = {
 }
 
 Labels = dict[tuple[str, Statement], list[int]]
+
+
+@dataclass
+class LabelFile:
+    labels: Labels  # (accession, statement) -> pages; [] = the statement is not in the document
+    tickers: dict[str, str]  # accession -> ticker, for every row read
+    errors: list[dict[str, str]] = field(default_factory=list)  # unreadable or duplicate lines
+    unlabelled: list[dict[str, str]] = field(default_factory=list)  # rows whose pages are still empty
 
 
 @dataclass
@@ -59,7 +80,9 @@ def parse_statement(text: str) -> Statement:
 
 
 def parse_pages(text: str) -> list[int]:
-    """"45" -> [45]; "45;46", "45, 46" or "45 46" -> [45, 46]; "45-47" -> [45, 46, 47]; "" -> []."""
+    """"45" -> [45]; "45;46", "45, 46" or "45 46" -> [45, 46]; "45-47" -> [45, 46, 47]; "none" or "" -> []."""
+    if text.strip().lower() in NOT_PRESENT:
+        return []
     pages: list[int] = []
     for part in re.split(r"[;,\s]+", text.strip()):
         if not part:
@@ -76,44 +99,35 @@ def parse_pages(text: str) -> list[int]:
     return sorted(set(pages))
 
 
-def load_labels(path: Path) -> tuple[Labels, dict[str, str], list[dict[str, str]]]:
-    """(labels by (accession, statement), ticker by accession, errors for unreadable lines)."""
+def load_labels(path: Path) -> LabelFile:
+    """The labels file: scored labels, tickers, errors for unreadable lines and rows not labelled yet (empty
+    pages). Raises DatasetError when the file or a required column is missing."""
     if not path.is_file():
         raise DatasetError(f"{path} not found; hand-label the test 10-Ks first ({', '.join(LABEL_COLUMNS)})")
-    labels: Labels = {}
-    tickers: dict[str, str] = {}
-    errors: list[dict[str, str]] = []
+    result = LabelFile(labels={}, tickers={})
     with path.open(encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         missing = [c for c in LABEL_COLUMNS if c not in (reader.fieldnames or [])]
         if missing:
             raise DatasetError(f"{path} is missing columns: {', '.join(missing)}")
         for line_no, row in enumerate(reader, start=2):
+            ticker = (row["ticker"] or "").strip()
             accession = (row["accession"] or "").strip()
+            result.tickers.setdefault(accession, ticker)
             try:
                 statement = parse_statement(row["statement"] or "")
+                if not (row["pages"] or "").strip():
+                    result.unlabelled.append({"ticker": ticker, "accession": accession, "statement": statement.value})
+                    continue
                 pages = parse_pages(row["pages"] or "")
             except ValueError as exc:
-                errors.append({"ticker": row["ticker"] or "", "accession": accession, "error": f"line {line_no}: {exc}"})
+                result.errors.append({"ticker": ticker, "accession": accession, "error": f"line {line_no}: {exc}"})
                 continue
-            if (accession, statement) in labels:
-                errors.append(
-                    {"ticker": row["ticker"] or "", "accession": accession, "error": f"line {line_no}: duplicate label"}
-                )
+            if (accession, statement) in result.labels:
+                result.errors.append({"ticker": ticker, "accession": accession, "error": f"line {line_no}: duplicate label"})
                 continue
-            labels[(accession, statement)] = pages
-            tickers[accession] = (row["ticker"] or "").strip()
-    return labels, tickers, errors
-
-
-def rendered_main_pdfs(settings: Settings) -> dict[str, Path]:
-    """Accession -> the rendered main-document PDF (status ok) the labels were read from."""
-    rows: list[Row] = read_jsonl(rendered_path(settings), RENDER_FIELDS)
-    return {
-        row["accession"]: settings.paths.pdf_dir / row["pdf_path"]
-        for row in rows
-        if row["is_main"] and row["status"] == STATUS_OK and row["pdf_path"]
-    }
+            result.labels[(accession, statement)] = pages
+    return result
 
 
 def page_basis_error(doc: TenkDoc, rendered: dict[str, Path]) -> str | None:
@@ -143,9 +157,11 @@ def evaluate_statement_pages(
     """Score find_statement_pages against the labels for every labelled test-split 10-K and write
     reports/statement_pages_eval.json. Raises DatasetError without a manifest or a labels file."""
     docs = tenk_documents(load_manifest(settings), SPLIT_TEST)
-    labels, label_tickers, errors = load_labels(labels_path(settings))
+    label_file = load_labels(labels_path(settings))
+    labels, label_tickers, errors = label_file.labels, label_file.tickers, label_file.errors
     by_accession = {doc.accession: doc for doc in docs}
-    for accession in sorted({a for a, _ in labels} - by_accession.keys()):
+    known = {a for a, _ in labels} | {row["accession"] for row in label_file.unlabelled}
+    for accession in sorted(known - by_accession.keys()):
         errors.append(
             {"ticker": label_tickers.get(accession, ""), "accession": accession, "error": "not a test-split 10-K"}
         )
@@ -204,6 +220,7 @@ def evaluate_statement_pages(
         "labelled_documents": len(labelled),
         "evaluated_documents": evaluated,
         "unlabelled": [doc.accession for doc in docs if doc not in labelled],
+        "unlabelled_rows": label_file.unlabelled,
         "statements": {
             s.value: {
                 **tally,
@@ -236,7 +253,31 @@ def format_statement_pages_eval(result: StatementPagesEval) -> list[str]:
             f"  {name:<10}{tally['labelled']:>9}{tally['found']:>7}"
             f"{'-' if first is None else f'{first:.1%}':>12}{'-' if exact is None else f'{exact:.1%}':>8}"
         )
+    if report["unlabelled_rows"]:
+        lines.append(f"  {len(report['unlabelled_rows'])} label rows still have empty pages (not scored)")
     for error in result.errors:
         lines.append(f"  error {error['ticker']} {error['accession']}: {error['error']}")
     lines.append(f"  report: {result.path}")
     return lines
+
+
+def write_label_template(settings: Settings, force: bool = False) -> tuple[Path, int]:
+    """Write data/labels/statement_pages_template.csv: three rows (INCOME, BALANCE, CASH_FLOW) per test-split 10-K
+    with pages empty and the absolute path of the rendered 10-K PDF to label from. Returns (path, row count).
+    Never writes statement_pages.csv; raises FileExistsError when the template exists and force is False."""
+    path = template_path(settings)
+    if path.resolve() == labels_path(settings).resolve():
+        raise ValueError(f"refusing to overwrite the labels file {path}")
+    if path.exists() and not force:
+        raise FileExistsError(f"{path} already exists; use --force to overwrite it")
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(TEMPLATE_COLUMNS)
+    rows = 0
+    for listing in list_tenks(settings, SPLIT_TEST):
+        for statement in Statement:
+            pdf = str(listing.pdf_path) if listing.pdf_path is not None else ""
+            writer.writerow([listing.doc.ticker, listing.doc.accession, statement.value, "", pdf])
+            rows += 1
+    write_atomic(path, buffer.getvalue().encode("utf-8"))
+    return path, rows
