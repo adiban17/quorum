@@ -21,7 +21,8 @@ from pathlib import Path
 import pymupdf
 
 from quorum.config import Settings
-from quorum.simulator.files import Row, doc_sort_key, require_jsonl, write_atomic, write_jsonl
+from quorum.fileio import write_atomic
+from quorum.simulator.files import Row, doc_sort_key, require_jsonl, write_jsonl
 from quorum.simulator.render import RENDER_FIELDS, STATUS_OK, rendered_path
 
 logger = logging.getLogger(__name__)

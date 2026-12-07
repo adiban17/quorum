@@ -1,4 +1,4 @@
-"""Command-line entry point: sec-sync, build-dataset, send-emails, worker, eval and more."""
+"""Command-line entry point: sec-sync, build-dataset, send-emails, ingest, worker, eval and more."""
 
 from __future__ import annotations
 
@@ -15,7 +15,10 @@ from sqlalchemy.orm import Session
 from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
+from quorum.db.status import EmailSource
 from quorum.eval.dataset_stats import compute_stats, format_stats
+from quorum.ingest.run import IngestSummary, run_ingest
+from quorum.ingest.sources import EmlFolderSource, ImapSource, MailSource, SourceError
 from quorum.logging_setup import setup_logging
 from quorum.sec.client import SecClient
 from quorum.sec.facts import load_field_concept_map, sync_facts
@@ -297,6 +300,49 @@ def _cmd_dataset_stats(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_FAILURES if stats.errors else EXIT_OK
 
 
+# --------------------------------------------------------------------------- ingest
+
+
+def format_ingest_summary(summary: IngestSummary, source: str) -> list[str]:
+    lines = [
+        (
+            f"ingest ({source}): {summary.emails_seen} emails seen, {summary.emails_new} new, "
+            f"{summary.emails_duplicate} duplicate, {len(summary.failures)} failed"
+        ),
+        (
+            f"  attachments: {summary.attachments_saved} saved, {summary.duplicate_files} duplicate files, "
+            f"{summary.pdfs} PDFs, {summary.zips} zips ({summary.zips_rejected} rejected)"
+        ),
+        f"  packets: {summary.packets_received} received, {summary.packets_failed} failed",
+    ]
+    lines += [f"    {f.uid}: {f.message}" for f in summary.failures]
+    return lines
+
+
+def _cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
+    source: MailSource
+    if args.source == EmailSource.IMAP:
+        source = ImapSource(settings, since_days=args.since_days)
+    else:
+        if args.since_days is not None:
+            logger.info("ingest: --since-days only applies to --source imap; ignored")
+        source = EmlFolderSource(settings)
+    try:
+        summary = run_ingest(settings, source, get_engine())
+    except SourceError as exc:
+        logger.error("ingest (%s): %s", args.source, exc)
+        return EXIT_FAILURES
+    _log_lines(format_ingest_summary(summary, args.source))
+    return EXIT_FAILURES if summary.failures else EXIT_OK
+
+
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or more, got {value}")
+    return value
+
+
 def _log_lines(lines: Sequence[str]) -> None:
     for line in lines:
         logger.info(line)
@@ -345,6 +391,17 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--split", choices=(SPLIT_TRAIN, SPLIT_TEST))
     send.add_argument("--kind", choices=(KIND_FULL, KIND_BUNDLE, KIND_SINGLE))
     send.set_defaults(handler=_cmd_send_emails)
+
+    ingest = commands.add_parser(
+        "ingest", help="Store new emails, attachments and packets from a mail source."
+    )
+    ingest.add_argument("--source", choices=[s.value for s in EmailSource], required=True)
+    ingest.add_argument(
+        "--since-days",
+        type=_non_negative_int,
+        help="IMAP only: emails from the last N days (default: ingest.since_days).",
+    )
+    ingest.set_defaults(handler=_cmd_ingest)
 
     stats = commands.add_parser("dataset-stats", help="Packet statistics and manifest validation.")
     stats.set_defaults(handler=_cmd_dataset_stats)

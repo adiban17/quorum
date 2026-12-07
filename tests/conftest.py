@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import io
+import zipfile
+from collections.abc import Iterator, Sequence
+from email.message import EmailMessage
 from functools import cache
 from pathlib import Path
 
@@ -67,6 +70,51 @@ def make_pdf(path: Path, pages: int, label: str = "page") -> Path:
     doc.save(path)
     doc.close()
     return path
+
+
+def pdf_bytes(pages: int = 2, label: str = "page", **save_options: object) -> bytes:
+    """An in-memory PDF with `pages` pages; save_options go to Document.tobytes (e.g. encryption)."""
+    doc = pymupdf.open()
+    for number in range(1, pages + 1):
+        doc.new_page(width=200, height=200).insert_text((20, 40), f"{label} {number}")
+    data = doc.tobytes(**save_options)
+    doc.close()
+    return data
+
+
+def zip_of(members: list[tuple[str, bytes]]) -> bytes:
+    """A deflated zip holding the given (name, bytes) members, names written as given."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members:
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def make_eml(
+    attachments: Sequence[tuple[str, bytes, str]] = (),
+    message_id: str | None = "<msg-1@test.example>",
+    subject: str | None = "Documents for review",
+    date: str | None = "Mon, 07 Dec 2026 10:30:00 +0000",
+) -> bytes:
+    """An email as bytes with (filename, bytes, mime) attachments; None leaves that header out."""
+    message = EmailMessage()
+    message["From"] = "sender@example.com"
+    message["To"] = "inbox@example.com"
+    if subject is not None:
+        message["Subject"] = subject
+    if date is not None:
+        message["Date"] = date
+    if message_id is not None:
+        message["Message-ID"] = message_id
+    message.set_content("Please see attached.\n")
+    for name, data, mime in attachments:
+        maintype, subtype = mime.split("/")
+        if maintype == "text":
+            message.add_attachment(data.decode("utf-8"), subtype=subtype, filename=name)
+        else:
+            message.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
+    return message.as_bytes()
 
 
 DEFAULT_SECTORS = {"Banks": ["BKA", "BKB", "BKC"], "Tech": ["TCA", "TCB", "TCC"]}
