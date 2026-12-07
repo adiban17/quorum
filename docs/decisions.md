@@ -393,16 +393,25 @@
   34,389 packet pages): OOF F1 rules 0.840, pairwise 0.899, hybrid 0.900; variant b_context chosen, every
   variant within 0.02 of the others. Round-3 test numbers are not recorded here. Round 4 (exhibit labels): OOF
   F1 rules 0.911, pairwise 0.965 (P 0.985, R 0.946), hybrid 0.960; variant c_balanced chosen; singles exact
-  match 1.000. Round 5 OOF: <to fill after real run>. Test (evaluated once, after round 5): <to fill after
-  real run>.
+  match 1.000.
+  Round 5 (final; 5 company folds, 142 packets scored out of fold, 23 cross-fold bundles left out): OOF F1 per
+  variant baseline 0.968, a_no_company 0.966, b_context 0.965, c_balanced 0.970, d_no_style 0.949; c_balanced
+  chosen (19 features); pairwise threshold 0.85, hybrid veto 0.50 / strong 0.99. OOF P / R / F1 / exact: rules
+  0.869 / 0.959 / 0.912 / 0.875; pairwise 0.980 / 0.961 / 0.970 / 0.940; hybrid 0.976 / 0.962 / 0.969 / 0.938.
+  Recommended (best OOF F1) and configured split.method: pairwise. Test, eval-split on the 59 test packets, run
+  once after the freeze, P / R / F1 / exact: rules 0.833 / 0.919 / 0.874 / 0.780; pairwise 0.935 / 0.901 /
+  0.918 / 0.852; hybrid 0.941 / 0.886 / 0.913 / 0.831 (pairwise by kind: full F1 0.925, exact 0.870; bundle F1
+  0.821, exact 0.667; single exact 1.000). The splitter is not changed based on these test numbers.
 - Splitter frozen after round 5: no further splitter changes from OOF diagnosis (features, rules, variants,
-  thresholds or method). The round-5 retrain is final; the test set is then evaluated once with eval-split and
-  that result is reported as it is, with no change made in response to it.
+  thresholds or method). The round-5 retrain is final; the test set was then evaluated once with eval-split
+  (after the freeze) and that result is reported as it is, with no change made in response to it.
 - Singles have no boundaries, so their boundary precision / recall / F1 is degenerate (1.0 when nothing is
   predicted, 0.0 for any false start); exact match is the number reported for them.
 - Known limitations of the frozen splitter: exhibits with no text label on their first page (MRK award terms,
   NVDA grant notices, COP's logo-only exhibit first pages), where only the other cues or the pairwise model can
-  find the start; and INTC's non-standard 10-K layout.
+  find the start; INTC's non-standard 10-K layout; and in exhibit-index pages, a wrapped line that starts
+  with "Exhibit 4.6 to PepsiCo, Inc.'s Current Report ..." is read as an exhibit header (round-5 OOF: 3 false
+  starts in pkt_0129). Recorded, not fixed, because the splitter is frozen.
 - Test-set disclosure: test packets were diagnosed once in round 2 (diagnose-split on pkt_0092, 0093, 0112,
   0113, 0114); in round 3 MA/NKE test pages were counted once to compare footer rules, and an earlier
   25-packet comparison sampled FULL packets from both splits. The footer rule was then justified again on
