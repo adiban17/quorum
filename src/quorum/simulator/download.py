@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import re
-import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from datetime import date
@@ -21,6 +18,14 @@ from quorum.db.models import Company, SecFiling
 from quorum.sec.client import SecClient, SecError, acc_dashed
 from quorum.sec.filing_docs import FilingDocument, FilingIndexError, document_url, list_documents
 from quorum.sec.registry import UniverseError
+from quorum.simulator.files import (
+    doc_sort_key,
+    merge_for_only,
+    normalise_tickers,
+    read_jsonl,
+    write_atomic,
+    write_jsonl,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,26 +133,14 @@ def is_supported(filename: str) -> bool:
     return Path(filename).suffix.lower() in SUPPORTED_EXTENSIONS
 
 
+def safe_type(raw_type: str) -> str:
+    """A document type usable in a file name: characters outside [A-Za-z0-9.-] become "_"."""
+    return _UNSAFE_TYPE_CHARS.sub("_", raw_type.strip())
+
+
 def document_filename(sequence: int | None, raw_type: str, filename: str) -> str:
     """Local name "<seq:03d>_<TYPE>_<filename>"; a missing sequence becomes 000."""
-    safe_type = _UNSAFE_TYPE_CHARS.sub("_", raw_type.strip())
-    return f"{sequence or 0:03d}_{safe_type}_{filename.strip()}"
-
-
-def normalise_tickers(only: Iterable[str]) -> set[str]:
-    return {t.strip().upper() for t in only}
-
-
-def _write_atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
+    return f"{sequence or 0:03d}_{safe_type(raw_type)}_{filename.strip()}"
 
 
 # --------------------------------------------------------------------------- selection
@@ -287,7 +280,7 @@ def download_filing(client: SecClient, filing: ChosenFiling, settings: Settings)
         if target.is_file() and target.stat().st_size > 0:
             on_disk += 1
         else:
-            _write_atomic(target, client.get_bytes(url, "archive"))
+            write_atomic(target, client.get_bytes(url, "archive"))
             downloaded += 1
         entries.append(
             CatalogEntry(
@@ -324,34 +317,14 @@ def catalog_path(settings: Settings) -> Path:
     return settings.paths.raw_html_dir / CATALOG_NAME
 
 
-def _catalog_sort_key(row: dict[str, Any]) -> tuple[str, str, int]:
-    sequence = row["sequence"]
-    return (row["ticker"], row["accession"], sequence if sequence is not None else -1)
-
-
 def read_catalog(path: Path) -> list[dict[str, Any]]:
     """Read catalog.jsonl (missing file = empty). Raises ValueError on a line that is not a catalog entry."""
-    if not path.exists():
-        return []
-    rows: list[dict[str, Any]] = []
-    for line_no, text in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not text.strip():
-            continue
-        try:
-            row = json.loads(text)
-        except ValueError as exc:
-            raise ValueError(f"{path} line {line_no}: not valid JSON") from exc
-        if not isinstance(row, dict) or not set(CATALOG_FIELDS) <= row.keys():
-            raise ValueError(f"{path} line {line_no}: not a catalog entry")
-        rows.append({name: row[name] for name in CATALOG_FIELDS})
-    return rows
+    return read_jsonl(path, CATALOG_FIELDS)
 
 
 def write_catalog(path: Path, rows: Iterable[dict[str, Any]]) -> int:
     """Write rows sorted by (ticker, accession, sequence), one JSON object per line, atomically."""
-    ordered = sorted(rows, key=_catalog_sort_key)
-    _write_atomic(path, "".join(json.dumps(row) + "\n" for row in ordered).encode("utf-8"))
-    return len(ordered)
+    return write_jsonl(path, rows, sort_key=doc_sort_key)
 
 
 # --------------------------------------------------------------------------- run
@@ -366,10 +339,7 @@ def run_download(
     are replaced and every other ticker's lines are kept.
     """
     path = catalog_path(settings)
-    kept: list[dict[str, Any]] = []
-    if only is not None:
-        replaced = normalise_tickers(only)
-        kept = [row for row in read_catalog(path) if row["ticker"] not in replaced]
+    existing = read_catalog(path) if only is not None else []  # a bad catalog fails before any work
 
     filings = select_filings(session, settings, client, only)
     result = DownloadResult(filings=len(filings))
@@ -396,7 +366,8 @@ def run_download(
         result.already_on_disk += got.already_on_disk
 
     result.documents = len(entries)
-    total = write_catalog(path, [*kept, *(asdict(e) for e in entries)])
+    new_rows = [asdict(e) for e in entries]
+    total = write_catalog(path, merge_for_only(existing, new_rows, only) if only is not None else new_rows)
     logger.info(
         "Download finished: %d filings, %d documents (%d downloaded, %d on disk), %d failures; "
         "catalog has %d lines",
