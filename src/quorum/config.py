@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_YAML_FILE = PROJECT_ROOT / "config" / "settings.yaml"
+PROJECT_ROOT_ENV = "QUORUM_PROJECT_ROOT"
 
 
 class ConfigError(RuntimeError):
@@ -165,8 +167,16 @@ def load_settings(
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    """Return the process-wide Settings, loaded once from the default locations."""
-    return load_settings()
+    """Return the process-wide Settings, loaded once.
+
+    If QUORUM_PROJECT_ROOT is set, .env, config/settings.yaml and every relative path are taken from
+    that directory instead of the repository root.
+    """
+    override = os.environ.get(PROJECT_ROOT_ENV, "").strip()
+    if not override:
+        return load_settings()
+    root = Path(override).expanduser()
+    return load_settings(root / ".env", root / "config" / "settings.yaml", root)
 
 
 def __getattr__(name: str) -> Any:

@@ -29,6 +29,7 @@ ENV_KEYS = (
     "MAIL_LABEL",
     "LLM_PROVIDER",
     "LLM_API_KEY",
+    "QUORUM_PROJECT_ROOT",
 )
 
 
