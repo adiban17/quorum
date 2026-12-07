@@ -1,0 +1,164 @@
+"""Tests for quorum.config: .env + YAML loading, validation and caching."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import SecretStr
+
+from quorum import config
+from quorum.config import PROJECT_ROOT, ConfigError, load_settings
+
+YAML_TEXT = """\
+paths:
+  data_dir: data
+  db_path: data/quorum.db
+  sec_cache_dir: data/sec_cache
+sec:
+  max_requests_per_second: 5
+  timeout_seconds: 30
+  retries: 3
+  cache_ttl_hours:
+    registry: 168
+    submissions: 24
+    facts: 24
+  keep_forms: ["10-K", "10-Q", "8-K"]
+"""
+
+ENV_TEXT = """\
+SEC_USER_AGENT="Test User test@example.com"
+IMAP_HOST=imap.test
+SMTP_HOST=smtp.test
+SMTP_PORT=2525
+MAIL_USER=user@test
+MAIL_APP_PASSWORD=secret-pw
+MAIL_TO=to@test
+LLM_PROVIDER=none
+LLM_API_KEY=sk-test
+"""
+
+
+def _write(tmp_path: Path, env_text: str = ENV_TEXT, yaml_text: str = YAML_TEXT) -> tuple[Path, Path]:
+    env_file = tmp_path / ".env"
+    yaml_file = tmp_path / "settings.yaml"
+    env_file.write_text(env_text)
+    yaml_file.write_text(yaml_text)
+    return env_file, yaml_file
+
+
+def test_load_settings_from_temp_env_and_yaml(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path)
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    assert s.sec_user_agent == "Test User test@example.com"
+    assert s.imap_host == "imap.test"
+    assert s.smtp_port == 2525
+    assert isinstance(s.mail_app_password, SecretStr)
+    assert s.mail_app_password.get_secret_value() == "secret-pw"
+    assert s.llm_api_key is not None and s.llm_api_key.get_secret_value() == "sk-test"
+    assert s.mail_label == "quorum"  # default when absent from .env
+    assert s.sec.keep_forms == ["10-K", "10-Q", "8-K"]
+    assert s.sec.max_requests_per_second == 5
+    assert s.sec.cache_ttl_hours.facts == 24
+
+
+def test_relative_paths_resolve_under_project_root(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path)
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    root = tmp_path.resolve()
+    assert s.project_root == root
+    assert s.paths.db_path == root / "data" / "quorum.db"
+    assert s.paths.data_dir == root / "data"
+    assert s.paths.sec_cache_dir == root / "data" / "sec_cache"
+
+
+def test_absolute_paths_are_kept(tmp_path: Path) -> None:
+    abs_db = tmp_path / "elsewhere" / "q.db"
+    env_file, yaml_file = _write(tmp_path, yaml_text=YAML_TEXT.replace("data/quorum.db", str(abs_db)))
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path / "root")
+
+    assert s.paths.db_path == abs_db
+
+
+def test_environment_overrides_env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env_file, yaml_file = _write(tmp_path)
+    monkeypatch.setenv("SEC_USER_AGENT", "Env Override env@example.com")
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    assert s.sec_user_agent == "Env Override env@example.com"
+
+
+def test_missing_sec_user_agent_fails_fast(tmp_path: Path) -> None:
+    env_text = "\n".join(line for line in ENV_TEXT.splitlines() if not line.startswith("SEC_USER_AGENT"))
+    env_file, yaml_file = _write(tmp_path, env_text=env_text)
+
+    with pytest.raises(ConfigError, match="SEC_USER_AGENT"):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+
+@pytest.mark.parametrize("value", ['""', '"   "', '"Just A Name"'])
+def test_invalid_sec_user_agent_fails_fast(tmp_path: Path, value: str) -> None:
+    env_text = ENV_TEXT.replace('"Test User test@example.com"', value)
+    env_file, yaml_file = _write(tmp_path, env_text=env_text)
+
+    with pytest.raises(ConfigError, match="SEC_USER_AGENT"):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+
+def test_missing_yaml_file_raises(tmp_path: Path) -> None:
+    env_file, _ = _write(tmp_path)
+
+    with pytest.raises(ConfigError, match="not found"):
+        load_settings(env_file=env_file, yaml_file=tmp_path / "nope.yaml", project_root=tmp_path)
+
+
+def test_non_mapping_yaml_raises(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path, yaml_text="- just\n- a list\n")
+
+    with pytest.raises(ConfigError, match="mapping"):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+
+def test_invalid_yaml_section_raises_config_error(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path, yaml_text=YAML_TEXT.replace("retries: 3", "retries: lots"))
+
+    with pytest.raises(ConfigError, match="retries"):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+
+def test_repo_settings_yaml_parses(tmp_path: Path) -> None:
+    env_file, _ = _write(tmp_path)
+
+    s = load_settings(
+        env_file=env_file, yaml_file=PROJECT_ROOT / "config" / "settings.yaml", project_root=tmp_path
+    )
+
+    assert s.paths.db_path.name == "quorum.db"
+    assert "10-K" in s.sec.keep_forms
+
+
+def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    sentinel = object()
+
+    def fake_load() -> object:
+        calls.append(1)
+        return sentinel
+
+    monkeypatch.setattr(config, "load_settings", fake_load)
+
+    assert config.get_settings() is sentinel
+    assert config.get_settings() is sentinel
+    assert config.settings is sentinel
+    assert len(calls) == 1
+
+
+def test_unknown_module_attribute_raises() -> None:
+    with pytest.raises(AttributeError):
+        _ = config.not_a_setting
