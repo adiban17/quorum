@@ -55,13 +55,31 @@ def test_make_engine_creates_parent_folder(tmp_path: Path) -> None:
         eng.dispose()
 
 
-def test_init_db_creates_three_tables(engine: Engine) -> None:
-    assert set(inspect(engine).get_table_names()) == {"companies", "sec_filings", "xbrl_facts"}
+ALL_TABLES = {
+    "companies",
+    "sec_filings",
+    "xbrl_facts",
+    "emails",
+    "attachments",
+    "packets",
+    "documents",
+    "statement_pages",
+    "extractions",
+    "reconciliations",
+    "field_checks",
+    "assignments",
+    "pipeline_events",
+}
+
+
+def test_init_db_creates_all_tables(engine: Engine) -> None:
+    assert set(inspect(engine).get_table_names()) == ALL_TABLES
+    assert len(ALL_TABLES) == 13
 
 
 def test_init_db_is_idempotent(engine: Engine) -> None:
     init_db(engine)
-    assert len(inspect(engine).get_table_names()) == 3
+    assert set(inspect(engine).get_table_names()) == ALL_TABLES
 
 
 def test_pragmas_are_set(engine: Engine) -> None:

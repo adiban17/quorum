@@ -46,6 +46,23 @@
 - sec-sync --only TICKER...: still refreshes the registry and universe; tickers outside the universe are an
   error before any company is synced. The summary always counts over the whole universe in the database.
 - CLI exit codes: 0 all companies synced, 1 at least one company step failed, 2 config or universe error.
+- Schema: all 13 tables (companies, sec_filings, xbrl_facts, emails, attachments, packets, documents,
+  statement_pages, extractions, reconciliations, field_checks, assignments, pipeline_events) are defined up front
+  in quorum.db.models, with ORM relationships both ways. Later phases and the UI do not change db/models.py;
+  ask first if one must.
+- Status values live in quorum.db.status (StrEnum: PacketStatus, Statement, ExtractionMethod, EntityStatus,
+  FilingStatus, FieldCheckStatus, Queue, Decision, EventStatus, EmailSource) and are used everywhere: pipeline,
+  UI and tests, never bare strings. Each is stored as its value in a VARCHAR column with a named CHECK
+  (ck_<table>_<column>) listing the allowed values, and loads back as the enum member.
+- Re-runnable stages: every FK is ON DELETE CASCADE (documents.parent_document_id is ON DELETE SET NULL), so a
+  stage re-runs by deleting its own rows for a packet or document and rewriting them. One-to-many
+  relationships use passive_deletes so the database does the deleting (needs PRAGMA foreign_keys=ON, set in
+  make_engine). Heartbeat pipeline_events have packet_id NULL.
+- attachments.sha256 is unique: an identical file seen again is a duplicate that ingest must skip. One packet
+  per attachment, one reconciliation per document.
+- reconciliations.matched_cik / matched_accession are plain strings, not FKs, so SEC re-syncs never cascade
+  into them. extractions.bbox is JSON [x0, y0, x1, y1] (SQL NULL when absent). Free-text columns:
+  split_method, doc_type, field, stage, current_stage.
 - Dataset filing selection (simulator.download.select_filings): exact forms only. The newest
   dataset.tenk_per_company "10-K" and tenq_per_company "10-Q" by report_date desc (NULLs last, then
   filing_date, accession). 8-K: walk the 10 newest by filing_date and keep the first eightk_per_company whose
