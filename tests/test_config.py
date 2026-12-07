@@ -146,6 +146,9 @@ def test_repo_settings_yaml_parses(tmp_path: Path) -> None:
     assert s.dataset.tenk_per_company == 2
     assert "EX-31" in s.dataset.exhibit_types
     assert s.mail.noise.png == 0.2
+    assert s.paths.inbox_dir == tmp_path.resolve() / "data" / "inbox"
+    assert (s.ingest.since_days, s.ingest.max_zip_files) == (14, 50)
+    assert (s.ingest.max_zip_mb, s.ingest.max_pdf_pages) == (200, 400)
 
 
 def test_dataset_and_mail_default_when_absent(tmp_path: Path) -> None:
@@ -157,6 +160,9 @@ def test_dataset_and_mail_default_when_absent(tmp_path: Path) -> None:
     assert s.dataset.eightk_per_company == 1
     assert s.dataset.exhibit_types[0] == "EX-4"
     assert s.mail.batch_size == 10
+    assert s.paths.inbox_dir == tmp_path.resolve() / "data" / "inbox"
+    assert s.ingest.since_days == 14
+    assert s.ingest.max_pdf_pages == 400
 
 
 def test_exhibit_types_are_normalised(tmp_path: Path) -> None:
@@ -174,6 +180,8 @@ def test_exhibit_types_are_normalised(tmp_path: Path) -> None:
         "mail:\n  noise: {png: 1.5}\n",
         "dataset:\n  tenk_per_company: -1\n",
         "dataset:\n  exhibit_types: ['']\n",
+        "ingest:\n  max_zip_files: 0\n",
+        "ingest:\n  since_days: -1\n",
     ],
 )
 def test_invalid_dataset_or_mail_raises_config_error(tmp_path: Path, section: str) -> None:

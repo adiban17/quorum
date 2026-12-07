@@ -1,32 +1,20 @@
-"""File helpers shared by the simulator steps: atomic writes and JSON Lines tables."""
+"""File helpers shared by the simulator steps: JSON Lines tables, written atomically."""
 
 from __future__ import annotations
 
 import json
 import os
-import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
+
+from quorum.fileio import write_atomic
 
 Row = dict[str, Any]
 
 
 class DatasetError(RuntimeError):
     """A dataset input file is missing or unusable (an earlier build step has not run)."""
-
-
-def write_atomic(path: Path, data: bytes) -> None:
-    """Write data to path via a temp file in the same directory and os.replace, so readers never see half."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
 
 
 def read_jsonl(path: Path, fields: Sequence[str]) -> list[Row]:
