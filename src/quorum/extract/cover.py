@@ -1,0 +1,1 @@
+"""Extract cover-page fields."""

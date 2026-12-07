@@ -1,0 +1,1 @@
+"""Classify individual pages."""

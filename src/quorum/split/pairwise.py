@@ -1,0 +1,1 @@
+"""Pairwise page-boundary splitter."""
