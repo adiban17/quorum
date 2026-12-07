@@ -35,7 +35,9 @@ from quorum.simulator.packets import (
 )
 from quorum.simulator.render import RenderResult, render_catalog
 
-logger = logging.getLogger(__name__)
+# Not __name__: under `python -m quorum.cli` that is "__main__", and the console filter only shows
+# INFO from "quorum.cli". Progress callbacks (_render_progress) log through this same logger.
+logger = logging.getLogger("quorum.cli")
 
 EXIT_OK = 0
 EXIT_FAILURES = 1

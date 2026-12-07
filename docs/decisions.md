@@ -40,6 +40,11 @@
 - Logging: setup_logging writes INFO+ from everything to a rotating logs/quorum.log (5 MB x 5,
   settings.paths.logs_dir), including every SEC GET. The console shows INFO only from quorum.cli (progress
   and summary) plus WARNING+ from everything else. Calling it again replaces its own handlers.
+- CLI logger: cli.py uses logging.getLogger("quorum.cli"), never __name__, because under
+  python -m quorum.cli the module is __main__ and the console filter would drop every INFO line.
+  Progress callbacks log through the same logger. tests/test_cli.py runs the CLI as a real subprocess.
+- QUORUM_PROJECT_ROOT (optional env var): when set, get_settings() reads .env and config/settings.yaml
+  from that directory and resolves relative paths under it. Used by subprocess CLI tests.
 - sec-sync transactions: load_registry + mark_universe commit together first; then per company,
   sync_submissions and sync_facts each run in their own transaction and both always run. Any Exception in a
   step is logged with traceback, recorded as (ticker, step, message) and the run continues; Ctrl-C stops it.

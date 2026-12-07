@@ -199,6 +199,36 @@ def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(calls) == 1
 
 
+def test_get_settings_uses_project_root_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "settings.yaml").write_text(YAML_TEXT)
+    (tmp_path / ".env").write_text('SEC_USER_AGENT="Root User root@example.com"\n')
+    monkeypatch.setenv(config.PROJECT_ROOT_ENV, str(tmp_path))
+
+    settings = config.get_settings()
+
+    assert settings.project_root == tmp_path.resolve()
+    assert settings.sec_user_agent == "Root User root@example.com"
+    assert settings.paths.packets_dir == tmp_path.resolve() / "data" / "packets"
+    assert settings.paths.logs_dir == tmp_path.resolve() / "logs"
+
+
+def test_get_settings_project_root_without_yaml_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(config.PROJECT_ROOT_ENV, str(tmp_path))
+    with pytest.raises(ConfigError, match="Settings file not found"):
+        config.get_settings()
+
+
+def test_get_settings_ignores_blank_project_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    sentinel = object()
+    monkeypatch.setattr(config, "load_settings", lambda: sentinel)
+    monkeypatch.setenv(config.PROJECT_ROOT_ENV, "  ")
+
+    assert config.get_settings() is sentinel
+
+
 def test_unknown_module_attribute_raises() -> None:
     with pytest.raises(AttributeError):
         _ = config.not_a_setting

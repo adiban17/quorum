@@ -3,22 +3,27 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, func, select
 
-from conftest import RoutedGet, write_rendered_dataset
+from conftest import ENV_KEYS, RoutedGet, write_rendered_dataset
 from quorum import cli
-from quorum.config import Settings
+from quorum.config import PROJECT_ROOT, PROJECT_ROOT_ENV, Settings, load_settings
 from quorum.db.models import SecFiling
 from quorum.db.session import get_session
+from quorum.logging_setup import ConsoleFilter
 from quorum.sec.client import SecClient
 from quorum.sec.facts import companyfacts_url
 from quorum.sec.registry import COMPANY_TICKERS_URL, UniverseError
 from quorum.sec.submissions import SUBMISSIONS_BASE, submissions_url
 from quorum.simulator.download import catalog_path, write_catalog
 from quorum.simulator.mailer import SendResult
+from quorum.simulator.packets import build_packets
 
 AAPL, XYZ = "0000320193", "0000999001"
 
@@ -279,3 +284,64 @@ def test_send_emails_smtp_error_exits_1(dataset_main: Settings, monkeypatch: pyt
 
     monkeypatch.setattr(cli, "send_emails", fake_send)
     assert cli.main(["send-emails", "--n", "2", "--mode", "smtp"]) == cli.EXIT_FAILURES
+
+
+# --------------------------------------------------------------------------- console output under python -m
+
+SUBPROCESS_YAML = """\
+paths:
+  data_dir: data
+  db_path: data/quorum.db
+  sec_cache_dir: data/sec_cache
+sec:
+  max_requests_per_second: 5
+  timeout_seconds: 30
+  retries: 3
+  cache_ttl_hours: {registry: 168, submissions: 24, facts: 24}
+  keep_forms: ["10-K", "10-Q", "8-K"]
+dataset:
+  test_companies_per_sector: 1
+  bundle_packets: 4
+  single_packets: 3
+"""
+USER_AGENT = "Test User test@example.com"
+
+
+def test_cli_logger_passes_console_filter() -> None:
+    assert cli.logger.name == "quorum.cli"
+    record = cli.logger.makeRecord(cli.logger.name, logging.INFO, __file__, 0, "summary", None, None)
+    assert ConsoleFilter().filter(record)
+
+
+def test_dataset_stats_subprocess_prints_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run the real `python -m quorum.cli`, where the module is __main__, and read the console."""
+    yaml_file = tmp_path / "config" / "settings.yaml"
+    yaml_file.parent.mkdir()
+    yaml_file.write_text(SUBPROCESS_YAML)
+    monkeypatch.setenv("SEC_USER_AGENT", USER_AGENT)
+    settings = load_settings(tmp_path / ".env", yaml_file, tmp_path)
+    write_rendered_dataset(settings)
+    build_packets(settings)
+
+    env = {k: v for k, v in os.environ.items() if k not in ENV_KEYS}
+    env.update(
+        {
+            "SEC_USER_AGENT": USER_AGENT,
+            PROJECT_ROOT_ENV: str(tmp_path),
+            "PYTHONPATH": os.pathsep.join(filter(None, [str(PROJECT_ROOT / "src"), env.get("PYTHONPATH")])),
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-m", "quorum.cli", "dataset-stats"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=tmp_path,
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == cli.EXIT_OK, result.stderr
+    assert "dataset: 19 packets" in result.stderr
+    assert "manifest check: OK" in result.stderr
+    assert "dataset: 19 packets" in (tmp_path / "logs" / "quorum.log").read_text()
