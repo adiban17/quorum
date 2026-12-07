@@ -24,7 +24,7 @@ from quorum.split.base import Range
 
 logger = logging.getLogger(__name__)
 
-FEATURES_VERSION = 3  # 3: footer from the lowest row anywhere, with section prefixes
+FEATURES_VERSION = 4  # 3: footer anywhere with section prefixes; 4: exhibit-label round (cache reset)
 PROGRESS_EVERY = 10
 
 ProgressFn = Callable[[int, int], None]  # (packets done, total)

@@ -241,14 +241,14 @@ def test_train_splitter_end_to_end(train_settings: Settings) -> None:
     }
 
     bundle = joblib.load(model_path(train_settings))
-    assert bundle["version"] == MODEL_VERSION == 3
+    assert bundle["version"] == MODEL_VERSION == 4
     assert bundle["variant"]["name"] == result.chosen_variant
     assert bundle["threshold"] == result.threshold
     assert bundle["validation"]["recommended_method"] == "rules"
 
     sidecar = joblib.load(oof_path(train_settings))
     assert result.oof_path == str(oof_path(train_settings))
-    assert sidecar["trained_at"] == bundle["trained_at"] and sidecar["version"] == 3
+    assert sidecar["trained_at"] == bundle["trained_at"] and sidecar["version"] == 4
     assert sidecar["variant"] == bundle["variant"]
     assert (sidecar["threshold"], sidecar["veto_threshold"], sidecar["strong_threshold"]) == (
         bundle["threshold"],
@@ -298,7 +298,7 @@ def test_feature_cache_is_reused_and_versioned(
     assert key.is_file()
     assert (
         key.name == f"pkt_0008_{file_sha256(packet.path)}_v{FEATURES_VERSION}.joblib"
-        and FEATURES_VERSION == 3
+        and FEATURES_VERSION == 4
     )
 
     def boom(_path: Path) -> list:

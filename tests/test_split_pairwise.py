@@ -272,3 +272,25 @@ def test_single_page_packet_is_one_document() -> None:
     splitter = PairwiseSplitter(vectorizer=None, model=None, threshold=0.5)
     assert splitter.predict_starts([page(0, "only page")]) == [0]
     assert splitter.predict_starts([]) == []
+
+
+def test_exhibit_label_features_use_the_lookback() -> None:
+    pages = [
+        page(0, "Exhibit 19", FILLER),
+        page(1, "Exhibit 19", FILLER),  # running header
+        page(2, "Body", FILLER),  # unlabelled page inside the exhibit
+        page(3, "Exhibit 19", FILLER),  # still the same exhibit
+        page(4, "Exhibit 31.1", FILLER),
+        page(5, "Exhibit 31.2", FILLER),  # same family, new document
+    ]
+    table = pair_table(pages)
+    same = table[:, ALL_FEATURES.index("signal_exhibit_label_same")].tolist()
+    changed = table[:, ALL_FEATURES.index("signal_exhibit_label_changed")].tolist()
+    header = table[:, ALL_FEATURES.index("signal_exhibit_header")].tolist()
+
+    assert same == [1.0, 0.0, 1.0, 0.0, 0.0]  # pages 1..5
+    assert changed == [0.0, 0.0, 0.0, 1.0, 1.0]
+    assert header == [1.0, 0.0, 1.0, 1.0, 1.0]
+    assert rules_start_flags(pages) == [True, False, False, False, True, True]
+    features = pair_features(pages[0], pages[1], 0.0)
+    assert features["signal_exhibit_label_same"] == 1.0 and features["signal_exhibit_label_changed"] == 0.0

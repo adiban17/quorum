@@ -19,12 +19,11 @@ import numpy as np
 from quorum.config import Settings
 from quorum.pdfutils.pages import PageFeatures, footer_step
 from quorum.split.base import normalise_starts
-from quorum.split.rules import SIGNAL_NAMES, is_start, page_signals
+from quorum.split.rules import PREV_PAGE_LABEL, SIGNAL_NAMES, is_start, page_signals, recent_labels
 
 MODEL_FILENAME = "splitter.joblib"
-MODEL_VERSION = (
-    3  # 2: variants, context features, hybrid; 3: footer_continues / footer_breaks, new footer rule
-)
+# 2: variants, context, hybrid; 3: footer_continues / footer_breaks; 4: exhibit labels (changed / same)
+MODEL_VERSION = 4
 
 EXTRA_FEATURES = (
     "tfidf_cosine",
@@ -100,9 +99,15 @@ def _upper_share(lines: Sequence[str]) -> float:
     return sum(ch.isupper() for ch in letters) / len(letters) if letters else 0.0
 
 
-def pair_features(prev: PageFeatures, cur: PageFeatures, tfidf_cosine: float) -> dict[str, float]:
-    """Features of the boundary between prev and cur, keyed and ordered as BASE_FEATURES."""
-    signals = page_signals(cur, prev)
+def pair_features(
+    prev: PageFeatures,
+    cur: PageFeatures,
+    tfidf_cosine: float,
+    prev_label: str | None | object = PREV_PAGE_LABEL,
+) -> dict[str, float]:
+    """Features of the boundary between prev and cur, keyed and ordered as BASE_FEATURES. prev_label is the
+    recent exhibit label (rules.recent_labels); by default prev's own label."""
+    signals = page_signals(cur, prev, prev_label)
     features: dict[str, float] = {f"signal_{name}": float(signals[name]) for name in SIGNAL_NAMES}
     step = footer_step(prev, cur)  # None when either footer is unknown or the sections differ
     prev_key, cur_key = _first_line_key(prev), _first_line_key(cur)
@@ -123,7 +128,8 @@ def pair_features(prev: PageFeatures, cur: PageFeatures, tfidf_cosine: float) ->
 
 def rules_start_flags(pages: Sequence[PageFeatures]) -> list[bool]:
     """Whether the rules call each page a start; page 0 always starts a document."""
-    return [i == 0 or is_start(page_signals(pages[i], pages[i - 1])) for i in range(len(pages))]
+    labels = recent_labels(pages)
+    return [i == 0 or is_start(page_signals(pages[i], pages[i - 1], labels[i])) for i in range(len(pages))]
 
 
 def adjacent_cosines(pages: Sequence[PageFeatures], vectorizer: Any) -> np.ndarray:
@@ -142,10 +148,11 @@ def pair_table(pages: Sequence[PageFeatures], cosines: np.ndarray | None = None)
     if len(pages) < 2:
         return np.zeros((0, len(ALL_FEATURES)))
     flags = rules_start_flags(pages)
+    labels = recent_labels(pages)
     rows = []
     for i in range(1, len(pages)):
         cosine = float(cosines[i - 1]) if cosines is not None else 0.0
-        features = pair_features(pages[i - 1], pages[i], cosine)
+        features = pair_features(pages[i - 1], pages[i], cosine, labels[i])
         features["prev_rules_start"] = float(flags[i - 1])
         features["next_rules_start"] = float(flags[i + 1]) if i + 1 < len(pages) else 0.0
         rows.append([features[name] for name in ALL_FEATURES])

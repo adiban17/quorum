@@ -41,7 +41,7 @@ from quorum.split.pairwise import (
     model_path,
     rules_start_flags,
 )
-from quorum.split.rules import RulesSplitter, page_signals
+from quorum.split.rules import RulesSplitter, page_signals, recent_labels
 
 REPORT_NAME = "split_error_analysis.md"
 EDGAR_REPORT_NAME = "edgar_header_artifact.json"
@@ -114,10 +114,11 @@ def diagnose_packet(
 ) -> PacketDiagnosis:
     """Compare predicted starts with the truth and describe every wrong page."""
     truth = set(packet.true_starts)
+    labels = recent_labels(pages)
     errors = []
     for page in sorted((set(predicted) - truth) | (truth - set(predicted))):
         features = pages[page]
-        signals = page_signals(features, pages[page - 1] if page else None)
+        signals = page_signals(features, pages[page - 1] if page else None, labels[page])
         errors.append(
             PageError(
                 error="false start" if page not in truth else "missed start",

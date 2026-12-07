@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from quorum.pdfutils.pages import PageFeatures, extract_page_features
-from quorum.split.rules import RulesSplitter, is_start, page_signals
+from quorum.split.rules import RulesSplitter, is_start, page_signals, parse_exhibit_label, recent_labels
 from split_support import (
     annual_filing,
     blank,
@@ -125,3 +127,99 @@ def test_rules_splitter_individual_pages(tmp_path: Path) -> None:
     features = extract_page_features(write_pdf(tmp_path / "p.pdf", specs))
     assert RulesSplitter().predict_starts(features) == [0, 3, 5, 7]
     assert RulesSplitter().predict_starts([]) == []
+
+
+# --------------------------------------------------------------------------- exhibit labels (round 4)
+
+
+@pytest.mark.parametrize(
+    ("line", "label"),
+    [
+        ("Exhibit 10.14.6", "10.14.6"),
+        ("EXHIBIT 21", "21"),
+        ("Exhibit (10-22)", "10.22"),
+        ("EXHIBIT (99-1)", "99.1"),
+        ("Exhibit (4-13)", "4.13"),
+        ("Exhibit 10(tt)", "10(TT)"),
+        ("Exhibit 4.13", "4.13"),
+        ("EXHIBIT (21)", "21"),
+        ("Exhibit 19.1", "19.1"),
+        ("Exhibit 10.2a", "10.2A"),
+        ("Exhibit 10-22", "10.22"),  # dash and dot forms normalise to the same label
+        ("Exhibit 31.1 Certification", "31.1"),  # a short title after the label is fine
+        ("  EXHIBIT   99.1  ", "99.1"),
+    ],
+)
+def test_parse_exhibit_label(line: str, label: str) -> None:
+    assert parse_exhibit_label([line, FILLER]) == label
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["as described in Exhibit 10.3", FILLER],  # a sentence mention
+        ["Exhibit 10.3 to the Credit Agreement dated as of May 1, 2024", FILLER],  # over 40 characters
+        ["EXHIBIT INDEX", FILLER],
+        ["Exhibits and Financial Statement Schedules", FILLER],
+        [FILLER, FILLER, FILLER, "EXHIBIT 21"],  # below the top 3 lines
+        [],
+    ],
+)
+def test_parse_exhibit_label_rejects(lines: list[str]) -> None:
+    assert parse_exhibit_label(lines) is None
+
+
+def test_running_header_is_not_a_start() -> None:
+    first, second = page("Exhibit 10.14.6", FILLER, index=1), page("Exhibit 10.14.6", FILLER, index=2)
+    signals = page_signals(second, first)
+
+    assert signals["exhibit_header"] and signals["exhibit_label_same"]
+    assert not signals["exhibit_label_changed"]
+    assert not is_start(signals)
+    assert RulesSplitter().predict_starts([first, second, page("Exhibit 10.14.6", FILLER, index=3)]) == [0]
+
+
+def test_label_changes_are_starts() -> None:
+    signals = page_signals(page("Exhibit 31.2", FILLER), page("Exhibit 31.1", FILLER))  # same family
+    assert signals["exhibit_label_changed"] and not signals["exhibit_label_same"] and is_start(signals)
+    after_none = page_signals(page("EXHIBIT (21)", FILLER), page("Body text", FILLER))
+    assert after_none["exhibit_label_changed"] and is_start(after_none)
+    assert page_signals(page("EXHIBIT 21", FILLER))["exhibit_label_changed"]  # no previous page
+
+
+def test_label_lookback_skips_an_unlabelled_page() -> None:
+    pages = [page("Exhibit 19", FILLER), page("Body text", FILLER), page("Exhibit 19", FILLER)]
+    assert recent_labels(pages) == [None, "19", "19"]
+    assert RulesSplitter().predict_starts(pages) == [0]  # the third page is not a start
+    signals = page_signals(pages[2], pages[1], recent_labels(pages)[2])
+    assert signals["exhibit_label_same"] and not signals["exhibit_label_changed"]
+    assert page_signals(pages[2], pages[1])["exhibit_label_changed"]  # without the look-back it would be
+
+
+def test_label_lookback_is_three_pages() -> None:
+    pages = [
+        page("Exhibit 19", FILLER),
+        *(page("Body text", FILLER) for _ in range(3)),
+        page("Exhibit 19", FILLER),
+    ]
+    assert recent_labels(pages)[4] is None
+    assert RulesSplitter().predict_starts(pages) == [0, 4]
+
+
+def test_same_label_from_two_companies_still_splits_on_certification(tmp_path: Path) -> None:
+    def cert(company: str) -> list:
+        return [
+            ("Exhibit 31.1", 12.0),
+            ("CERTIFICATION OF CHIEF EXECUTIVE OFFICER", 12.0),
+            (f"I have reviewed this report of {company} Corporation and believe it to be accurate.", 9.0),
+        ]
+
+    pdf = write_pdf(
+        tmp_path / "bundle.pdf", [cert("ALPHA"), body("ALPHA", None), cert("BETA"), body("BETA", None)]
+    )
+    pages = extract_page_features(pdf)
+
+    signals = page_signals(pages[2], pages[1], recent_labels(pages)[2])
+    assert signals["exhibit_label_same"] and not signals["exhibit_label_changed"]
+    assert signals["certification"]
+    assert RulesSplitter().predict_starts(pages) == [0, 2]
