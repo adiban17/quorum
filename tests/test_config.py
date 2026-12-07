@@ -240,3 +240,45 @@ def test_get_settings_ignores_blank_project_root(monkeypatch: pytest.MonkeyPatch
 def test_unknown_module_attribute_raises() -> None:
     with pytest.raises(AttributeError):
         _ = config.not_a_setting
+
+
+def test_reconcile_defaults_when_section_absent(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path)
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    r = s.reconcile
+    assert (r.match_threshold, r.review_threshold, r.report_date_tolerance_days) == (92, 80, 3)
+    assert (r.money_rel_tol, r.eps_abs_tol, r.verified_min_matches) == (0.005, 0.01, 5)
+    assert (r.doc_conf_review, r.annual_min_days, r.annual_max_days) == (0.6, 330, 380)
+    assert s.paths.sector_map == tmp_path.resolve() / "config" / "sector_map.csv"
+    assert s.paths.analysts_csv == tmp_path.resolve() / "config" / "analysts.csv"
+
+
+def test_reconcile_values_from_yaml(tmp_path: Path) -> None:
+    yaml_text = YAML_TEXT + "reconcile:\n  match_threshold: 95\n  eps_abs_tol: 0.02\n"
+    env_file, yaml_file = _write(tmp_path, yaml_text=yaml_text)
+
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+    assert s.reconcile.match_threshold == 95
+    assert s.reconcile.eps_abs_tol == 0.02
+    assert s.reconcile.review_threshold == 80
+
+
+def test_reconcile_review_threshold_above_match_is_rejected(tmp_path: Path) -> None:
+    yaml_text = YAML_TEXT + "reconcile:\n  match_threshold: 70\n"
+    env_file, yaml_file = _write(tmp_path, yaml_text=yaml_text)
+
+    with pytest.raises(ConfigError, match="review_threshold"):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+
+
+def test_repository_settings_yaml_has_reconcile_section(tmp_path: Path) -> None:
+    env_file, _ = _write(tmp_path)
+
+    s = load_settings(env_file=env_file, yaml_file=PROJECT_ROOT / "config" / "settings.yaml", project_root=tmp_path)
+
+    assert s.reconcile.match_threshold == 92
+    assert s.reconcile.annual_max_days == 380
+    assert s.paths.sector_map.name == "sector_map.csv"

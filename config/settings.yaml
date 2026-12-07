@@ -11,6 +11,8 @@ paths:
   packets_dir: data/packets
   eml_outbox_dir: data/eml_outbox
   inbox_dir: data/inbox
+  sector_map: config/sector_map.csv
+  analysts_csv: config/analysts.csv
 
 dataset:
   seed: 42
@@ -34,6 +36,17 @@ ingest:
   max_zip_files: 50                # zips with more entries are rejected
   max_zip_mb: 200                  # zips over this uncompressed size (MiB) are rejected
   max_pdf_pages: 400               # longer PDFs become FAILED packets
+
+reconcile:
+  match_threshold: 92              # token_sort_ratio (0-100) at or above: MATCHED
+  review_threshold: 80             # at or above (below match_threshold): NEEDS_REVIEW, else UNMATCHED
+  report_date_tolerance_days: 3    # filing report_date / XBRL end may differ from period_end by this much
+  money_rel_tol: 0.005             # money fields match within 0.5% relative difference
+  eps_abs_tol: 0.01                # EPS matches within $0.01
+  verified_min_matches: 5          # MATCH fields (of 6) needed for VERIFIED
+  doc_conf_review: 0.6             # doc_type_conf below this: NEEDS_REVIEW
+  annual_min_days: 330             # 10-K duration facts must span 330-380 days
+  annual_max_days: 380
 
 sec:
   max_requests_per_second: 5      # SEC limit is 10; we stay well under

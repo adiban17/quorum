@@ -207,3 +207,53 @@
   zips are recorded data, not run failures); 1 when an email failed and was rolled back or the IMAP source
   failed (SourceError); 2 for ConfigError (missing IMAP_HOST / MAIL_USER / MAIL_APP_PASSWORD, inbox_dir
   outside data_dir).
+- Phase 6 -> 7 input contract: a document's extractions rows use field names company_name, form_type,
+  period_end (text in raw_text, stripped; period_end strict ISO YYYY-MM-DD, anything else counts as missing;
+  value NULL) and revenue, net_income, eps_diluted, total_assets, cash_and_equivalents, operating_cash_flow
+  (the normalised number in value; multiplier is informational and never applied again). When several rows
+  exist for a field, the newest (created_at, then id) wins, so a HUMAN correction overrides.
+- Reconcile settings (settings.reconcile): match_threshold 92, review_threshold 80 (token_sort_ratio, 0-100),
+  report_date_tolerance_days 3, money_rel_tol 0.005, eps_abs_tol 0.01, verified_min_matches 5,
+  doc_conf_review 0.6, annual_min_days 330, annual_max_days 380. Paths: settings.paths.sector_map
+  (config/sector_map.csv) and settings.paths.analysts_csv (config/analysts.csv).
+- Entity match (quorum.reconcile.entity): normalise_name first replaces SEC state/qualifier tags with a space
+  (/DE/, /MD/, /NEW/, /NV: regex /[a-z]{2,4}/?(?![a-z]), case-insensitive, anywhere in the name; the lookahead
+  keeps a longer word after a slash, and A/S is not a tag), then casefolds, turns punctuation into spaces, drops
+  inc incorporated corp corporation co company ltd plc holdings group the, and collapses spaces. match_entity runs
+  rapidfuzz extractOne with fuzz.token_sort_ratio over every companies row (the whole registry), ordered
+  in_universe desc then cik so a tie picks a universe company. >= match_threshold MATCHED, >= review_threshold
+  NEEDS_REVIEW, else UNMATCHED with cik None; an empty name or registry is (None, 0.0, UNMATCHED). The
+  normalised names are cached per process, keyed by (engine URL, company count, max(updated_at)), so a
+  sec-sync or another database rebuilds it. reconciliations.match_score stores score / 100 (0-1, 3 decimals),
+  the scale the demo seed uses.
+- find_filing: sec_filings row of the matched cik with exactly the document's form (doc_type, never the
+  extracted form_type) and a report_date within report_date_tolerance_days of period_end; nearest first, then
+  newest filing_date, then accession.
+- sec_value: concepts in config/field_concepts.yaml priority order, the first with a qualifying fact wins. A fact
+  qualifies with the field's unit and accn == the matched accession, start NULL for instant fields, start set
+  for duration fields and, for a 10-K, (end - start) within annual_min_days..annual_max_days. The stage passes
+  the matched filing's report_date as period_end; end == report_date is preferred, else the closest end within
+  report_date_tolerance_days (then earlier end, then id). A prior-year fact in the same filing is ~1 year away,
+  so it can never fall inside that window.
+- compare: no SEC value NOT_IN_SEC (checked first), no extracted value NOT_EXTRACTED. rel_diff is signed
+  (extracted - sec) / |sec| and NULL when sec is 0. Money fields MATCH when |rel_diff| <= money_rel_tol (sec 0
+  matches only 0); EPS when |extracted - sec| <= eps_abs_tol. Both bounds are inclusive and a difference equal
+  to the tolerance up to float noise (math.isclose, rel 1e-9) counts as within it, e.g. 1.01 vs 1.00 for EPS.
+- filing_status for a 10-K, first rule wins: entity UNMATCHED or no filing UNMATCHED_ENTITY; entity
+  NEEDS_REVIEW or doc_type_conf < doc_conf_review (NULL counts as low) NEEDS_REVIEW; any MISMATCH MISMATCH;
+  >= verified_min_matches MATCH VERIFIED; else PARTIAL.
+- reconcile_document (quorum.reconcile.stage): always deletes the document's reconciliation first (field_checks
+  go by cascade), then dispatches on doc_type stripped and upper-cased. 10-K: entity + filing + the six field
+  checks (only when a filing was found; without one no field checks are written). 10-Q and 8-K: entity +
+  filing lookup, filing_status NOT_APPLICABLE, no field checks. EX-* and anything else (NULL, 10-K/A, unknown)
+  return None and leave no row. reason is a "; "-joined explanation (None for a clean VERIFIED). Flush only.
+- Routing (quorum.route.assign.route_document): only documents with a reconciliation (else None). Sector is
+  General for an UNMATCHED entity, else companies.sector when set, else sector_for_sic(companies.sic) (first
+  matching sector_map.csv range, else General). Analyst: role analyst of that sector (General analysts if the
+  sector has none, RoutingError if neither) with the fewest open assignments (decision IS NULL, by analyst_id),
+  ties by id. Queue REVIEW when filing_status is MISMATCH, PARTIAL, NEEDS_REVIEW or UNMATCHED_ENTITY, or
+  documents.needs_review, or entity_status is not MATCHED (so an unmatched 10-Q/8-K is reviewed too); the
+  reviewer is the role reviewer with the fewest open assignments by reviewer_id, ties by id. Otherwise
+  AUTO_CLEARED with no reviewer. analysts.csv capacity is read but not enforced.
+- Re-routing deletes the document's undecided assignments before counting load, then adds a new one even when
+  a decided assignment exists; decided assignments are never touched. Flush only.
