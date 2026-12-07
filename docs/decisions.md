@@ -89,11 +89,27 @@
   quorum.eval.dataset_stats, the only reader of manifest.jsonl. packets_dir also holds splits.jsonl and
   sent_log.jsonl.
 - Render: rendered.jsonl (pdf_dir) = catalog fields + pdf_path (relative to pdf_dir), page_count, status
-  (ok | skipped_too_long | failed), error; full rewrite without --only, merged with it (unknown ticker =
-  UniverseError). PDFs go to pdf_dir/<accession>/<seq:03d>_<TYPE>.pdf, written atomically; a PDF on disk
-  that opens with >= 1 page is reused, failed rows are retried. Exhibits over max_exhibit_pages are
-  skipped_too_long (PDF kept on disk); main documents never are. One failed document never stops the run;
-  a browser that cannot start does.
+  (ok | skipped_too_long | failed), error, render_version; full rewrite without --only, merged with it
+  (unknown ticker = UniverseError; other tickers' lines and versions are kept). PDFs go to
+  pdf_dir/<accession>/<seq:03d>_<TYPE>.pdf, written atomically. The existing rendered.jsonl is always read
+  first (a bad line raises before any work); a PDF on disk that opens with >= 1 page is reused only if its
+  previous row has render_version == RENDER_VERSION, else it is rendered again; failed rows are retried.
+  Exhibits over max_exhibit_pages are skipped_too_long (PDF kept on disk); main documents never are. One failed
+  document never stops the run; a browser that cannot start does.
+- EDGAR wrapper strip (RENDER_VERSION 2): before an .htm/.html/.txt is rendered, strip_edgar_wrapper removes
+  the leading <DOCUMENT>, <TYPE>, <SEQUENCE>, <FILENAME>, <DESCRIPTION> (each with its inline value, up to the
+  line end or a "<") and <TEXT> (with the one line break after it) tags, case-insensitive, after an optional
+  BOM, then the closing </TEXT> / </DOCUMENT> at the very end. Nothing else changes; a file that does not
+  start with these tags is rendered byte-identical. A stripped HTML file is written under its own name to a
+  temporary folder owned by the browser (removed on close) and loaded from there; raw_html is never modified.
+  Rows written before version 2 lack render_version; readers take it as an optional field (None).
+- render_version guards: manifest.jsonl and packets.jsonl rows carry render_version (the version of all
+  their documents). build_packets raises DatasetError (exit 2) if any status-ok rendered row is not at
+  RENDER_VERSION, and always regenerates every packet PDF (old pkt_*.pdf are deleted first; no packet row or
+  PDF from an earlier build is kept). validate_manifest reports packets at another render_version
+  (build-dataset and dataset-stats exit 1); quorum.eval.split_data.load_split_packets raises DatasetError on
+  them, so train-splitter, eval-split and diagnose-split never run on leaky packets; send-emails refuses
+  packets.jsonl rows at an older or missing version.
 - Render browser: Chromium started lazily (only when an .htm/.html/.txt needs rendering), one context with
   JavaScript off and context.route aborting every non-file:// request. The page is replaced after any
   render error (timeout, crash) and after every 100 browser renders. Progress goes through a callback the
@@ -207,6 +223,200 @@
   zips are recorded data, not run failures); 1 when an email failed and was rolled back or the IMAP source
   failed (SourceError); 2 for ConfigError (missing IMAP_HOST / MAIL_USER / MAIL_APP_PASSWORD, inbox_dir
   outside data_dir).
+- Manifest rule: training and evaluation need ground-truth boundaries, so both live in quorum.eval (the only
+  package allowed to read manifest.jsonl): quorum.eval.split_data loads it through dataset_stats.load_manifest,
+  and train_splitter / split_eval use split_data. Pipeline code (quorum.split, quorum.pipeline) never reads it,
+  never imports quorum.eval, and never mentions the manifest; tests/test_manifest_isolation.py checks this.
+- Split settings: paths.processed_dir (data/processed, must be inside data_dir, else ConfigError),
+  paths.models_dir (models), paths.features_dir (data/features); split.method rules | pairwise | hybrid | llm
+  (default pairwise), split.cv_folds (5, company folds for train-splitter validation; replaced
+  validation_fraction, whose single random hold-out of 6 companies was mostly energy and utilities).
+- Page features (quorum.pdfutils.pages): one page.get_text("dict") pass per page; lines rebuilt from spans in
+  block order. top_lines = first 12 non-empty lines, bottom_lines = last 3; largest_font_text = non-blank spans
+  within 0.5pt of the largest size (max 200 chars); char_count = non-whitespace characters; digit_ratio =
+  digits / char_count. A blank page has empty text and zero/None features.
+- Footer number (footer_page_number, footer_prefix): read from the lowest text row (lines whose tops are within
+  2pt of the lowest), at any height, its lines tried right to left. Chromium prints an HTML page's footer right
+  after its content, so the lowest row is the footer wherever it sits (a bottom-10% test missed most of them).
+  Forms: "Page N" / "Page N of M" (1-9999); "Page F-12", "F-12", "F - 12", "A-3", "S-1" (1-2 letters, prefix
+  upper-cased, 1-999); a bare "12" or "- 12 -" (1-999, so a bare year never counts); a short line (<= 40 chars,
+  with letters) that ends or starts with an integer 1-999 ("2025 FORM 10-K 28", "50 MASTERCARD 2024 FORM
+  10-K"), every other purely numeric token being a year (19xx/20xx), else it is a table row. Known limit: a
+  page whose last line is a bare small number (a table value) reads it as a page number.
+- footer_step(prev, cur): "continues" (both known, same prefix, cur == prev + 1), "breaks" (both known, same
+  prefix, any other number), else None: a missing footer or a different section (page 98 then F-1) is never a
+  break. Rule evidence, train companies only: 25 random train FULL packets (18 companies, 4,512 pages) gave
+  2,070 footers (vs 196 under bottom-10% plus suffix-only) and, inside documents, 909 continuing pairs and 21
+  breaks (vs 19 continuing).
+- Splitter protocol (quorum.split.base): predict_starts(pages) returns 0-based starts, sorted, unique, always
+  with 0 (empty for no pages), via normalise_starts; method is what actually ran and is stored as
+  documents.split_method (a splitter that fell back reports "rules"). starts_to_ranges gives 0-based inclusive
+  ranges. write_documents writes out_dir/<n>.pdf (n 1-based) with insert_pdf, garbage=3, deflate=True,
+  no_new_id=True, through write_atomic.
+- Rules (quorum.split.rules): a page starts a document when it has a start cue and no veto. Cues:
+  exhibit_label_changed (see exhibit labels); cover page ("SECURITIES AND EXCHANGE COMMISSION" and FORM
+  10-K/10-Q/8-K within the first 15 non-empty lines); press release ("FOR IMMEDIATE RELEASE" in the top lines,
+  or one top line with "reports" and "quarter"/"results"); certification ("CERTIFICATION PURSUANT TO" /
+  "CERTIFICATION OF" in the top lines); page_reset (footer_step is "breaks", cur == 1 and prev > 1: both
+  numbers known, same section). Vetoes: "EXHIBIT INDEX" / "INDEX TO EXHIBITS" in the top lines, fewer than 30
+  non-whitespace characters, "intentionally left blank", a top-3 line that is SIGNATURE(S). Neutral signals
+  (pairwise features only): exhibit_header, exhibit_label_same. Page 0 is always a start. EDGAR wrapper lines
+  are never a cue.
+- Exhibit labels (rounds 4-5, quorum.split.rules): parse_exhibit_label reads the first 3 non-empty lines; a
+  line counts only if it starts with "Exhibit <label>" (any length since round 5), the label followed by the
+  end of the line, whitespace, ":", "-", an em dash or an en dash and then any title. So "as described in
+  Exhibit 10.3" never counts, nor do "Exhibit Index", "Exhibit Number", "Exhibit No." (no label) or
+  "Exhibit 10.3." (another character after the label). Labels: \d{1,3}([.-]\d{1,3}){0,3}, an optional letter,
+  an optional "(xx)" sub-label, or the same in parentheses: "Exhibit 10.14.6", "EXHIBIT 21", "Exhibit (10-22)",
+  "EXHIBIT (99-1)", "Exhibit 10(tt)", "Exhibit 10.3 Form of Shareholder Value Award ...", "Exhibit 21 - MERCK
+  & CO., INC. SUBSIDIARIES". Normalised upper-case, "-" read as "." ("10-22" = "10.22"), outer parentheses
+  dropped, "10(tt)" = "10(TT)". XBRL exhibits (101, 104 and any 101.x / 104.x) give no label (the next top
+  line is tried), so "Exhibit 101:" on a 10-K's last pages never fires. A page whose top lines say "Exhibit
+  Index" / "Index to Exhibits" gives no label: it lists labels, and without this rule (once the length limit
+  went) its "Exhibit 21.1 Subsidiaries ..." row made the real EX-21.1 page right after it look like the same
+  label. The current label is compared with the most recent label on the previous 3 pages (recent_labels), so
+  one unlabelled page inside a running-header exhibit (X, none, X) does not make the next page look new:
+  exhibit_header = a label is present; exhibit_label_same = it equals that recent label;
+  exhibit_label_changed = present and different or no recent label. Only exhibit_label_changed is a start cue,
+  so a running header ("Exhibit 19" on every page) never is. Two documents with the same label back to back
+  (company A's then company B's "Exhibit 31.1" certification in a bundle) still split through their other
+  cues (certification).
+  Evidence (diagnose-split --oof). Round 3: running headers on every exhibit page in COP, INTC and NEE fired
+  exhibit_header on every page (many rules false starts, pairwise p 0.5-0.9); P&G "Exhibit (10-22)",
+  "EXHIBIT (21)", "Exhibit (4-13)", "EXHIBIT (99-1)" and NEE "Exhibit 10(tt)" were not recognised (31 missed
+  starts in two P&G packets, p near 0); "Exhibit 31.2" right after 31.1 was missed (p 0.46 vs threshold 0.47).
+  Round 4: long label lines (LLY, MRK titles after the label) were rejected by the 40-character limit, and XBRL
+  "Exhibit 101:" pages at the end of 10-Ks fired as exhibit starts.
+- Pairwise features (quorum.split.pairwise, for page i and page i-1): BASE_FEATURES = every rules signal of
+  page i (0/1), tf-idf cosine with the previous page (rows are L2-normalised, so the dot product),
+  footer_continues and footer_breaks (footer_step; both 0 when either footer is unknown or the sections differ,
+  so unknown is no longer the same as a break), char ratio (cur+1)/(prev+1), digit_ratio difference, largest
+  font size, uppercase share of the top lines, first top line changed (lowercased, digits stripped).
+  CONTEXT_FEATURES = prev_rules_start and next_rules_start (the rules' start decision for pages i-1 and i+1;
+  page 0 counts as a start, past the end as 0). A Variant picks BASE_FEATURES minus drop, plus the context
+  features if context, and balanced (class-balanced sample_weight, n / (2 * class count)).
+- Splitter model: models_dir/splitter.joblib is bundle version 5 (3: footer_continues / footer_breaks and the
+  new footer rule; 4: exhibit labels; 5: label edge cases), a dict {version, variant, feature_names, vectorizer
+  (None when tfidf_cosine is not used), model, threshold, veto_threshold, strong_threshold, validation (OOF
+  metrics and recommended method), trained_at}, written atomically. load_bundle raises FileNotFoundError, or
+  SplitterModelError for an unreadable file, any other version (older bundles fall back to rules with one
+  warning through get_splitter), unknown feature names, or tfidf_cosine without a vectoriser. Page i starts a
+  document for pairwise when predict_proba >= threshold. train-splitter also writes
+  models_dir/splitter_oof.joblib {version, trained_at (the bundle's), variant, threshold, veto_threshold,
+  strong_threshold, probs {packet_id: OOF probabilities of pages 1..n-1}} for diagnose-split --oof.
+- get_splitter(settings): rules -> RulesSplitter; pairwise / hybrid -> PairwiseSplitter / HybridSplitter
+  from the bundle, or RulesSplitter with one WARNING when the model is missing or unusable (old bundles
+  included); llm -> LlmSplitter. The CLI builds one splitter per run.
+- LLM: quorum.llm.provider.get_provider returns None for LLM_PROVIDER=none, and for any other name (none is
+  implemented yet) with a WARNING. LlmSplitter without a provider logs one WARNING when built and returns the
+  rules output (method "rules"). With a provider: windows of 6 pages stepping by 5 (overlap 1; the overlap page
+  is context, its decision belongs to the previous window), first 25 lines per page labelled Page 1..6, reply
+  {"starts": [window-local page numbers]}; a window that raises or answers in another shape uses the rules
+  starts for its own pages with a WARNING.
+- Feature cache: features_dir/<packet_id>_<sha256 of the PDF bytes on disk>_v<FEATURES_VERSION>.joblib =
+  {version, pages}, FEATURES_VERSION 5 (3: the footer rule; 4 and 5: bumped with the exhibit-label rounds, which
+  change no PageFeatures field, as clean resets). The sha256 is computed from the file, never taken from the
+  manifest, so a rebuilt or re-rendered packet always misses; another version inside the file or an unreadable
+  file is recomputed and rewritten atomically. Only quorum.eval uses it; split_packet always extracts features.
+- train-splitter validation: grouped 5-fold (split.cv_folds) by company, stratified by sector from
+  splits.jsonl: per sector (sorted; missing = Unknown) the sorted tickers are shuffled with Random(dataset.seed)
+  and dealt round-robin with one counter across sectors (k = min(cv_folds, companies); at least 2 companies).
+  In fold k a packet is fitted only if none of its companies is in fold k; its out-of-fold (OOF) probabilities
+  come only from the fold that holds all of its companies. Bundles whose companies span folds are never scored
+  (counted in the log and in split_ablation.json), so no packet is scored by a model that saw one of its
+  companies. Every choice below is made on OOF scores, never on test; the chosen variant is then refit on all
+  train packets (TfidfVectorizer sublinear_tf, max_features 20000, english stop words, if the variant uses
+  tfidf; GradientBoostingClassifier(random_state=seed)) and saved.
+- train-splitter ablation: variants baseline, (a) a_no_company (drop tfidf_cosine, first_line_changed),
+  (b) b_context (add prev/next rules_start), (c) c_balanced (sample_weight), (d) d_no_style (drop
+  top_upper_share, largest_font_size: on real data top_upper_share made all-caps body headings look like
+  starts). Then a greedy combination: from baseline, add the changes that beat it, largest gain first, keeping
+  each only if OOF F1 improves. Each variant tunes its own threshold over 0.05..0.95 (best micro boundary F1,
+  ties closest to 0.5); the variant with the best OOF F1 is kept (ties: the earlier, simpler one). The table goes
+  to project_root/reports/split_ablation.json.
+- Hybrid (quorum.split.hybrid): page i starts a document when (the rules call it a start and p_i >=
+  veto_threshold) or p_i >= strong_threshold, p_i being the chosen variant's probability; page 0 always starts.
+  Tuned on the OOF probabilities over veto 0.00..0.50 x strong 0.80..0.99 (step 0.01) for micro boundary F1;
+  ties go to the setting closest to the rules alone (higher strong, then lower veto).
+- Method choice: train-splitter reports rules, pairwise and hybrid on the same OOF packets (overall and per
+  kind: precision, recall, F1, exact match) and recommends the best OOF F1 (ties: rules, then pairwise, then
+  hybrid). It never edits settings.yaml; split.method is changed by hand.
+- Split metrics (quorum.eval.metrics): boundaries are starts except page 0, counted micro over packets.
+  Precision is 1 when nothing is predicted, recall 1 when there is nothing to find, F1 0 when P + R = 0.
+  Exact match = true documents whose (start, end) is predicted / true documents.
+- eval-split: test packets only; methods rules, pairwise and hybrid if the model loads, llm if get_provider
+  returns one. Per method: overall and per-kind precision / recall / F1, exact match, seconds per packet
+  (predict_starts only, features cached), and up to 5 worst packets (false + missed starts, then packet_id).
+  Writes project_root/reports/split_eval.json. A packet that cannot be read is listed as an error and skipped.
+  It is for reporting only; no threshold or method is chosen from it.
+- split_packet(session, packet_id, settings, splitter=None): only RECEIVED or SPLIT packets (others are
+  "skipped", unknown ids "missing", no event). Writes a STARTED event, then reads features, predicts and writes
+  the documents into a staging folder processed_dir/.<id>-*. Any error there removes the staging folder, sets
+  the packet FAILED with error "split: <Type>: <message>" and current_stage "split", writes a FAILED event with
+  duration_ms and returns without raising; earlier documents and files stay. On success the packet's documents
+  are deleted (the database cascade does the rest), the staging folder replaces processed_dir/<id>/, Document
+  rows get 1-based doc_index / start_page / end_page and the data_dir-relative path, the packet becomes SPLIT
+  (error cleared) and an OK event records "<n> documents (<method>)" and duration_ms. It flushes and never
+  commits. ConfigError (processed_dir outside data_dir) and database errors propagate.
+- split CLI: split --packet ID ... | --all (every RECEIVED packet), one transaction per packet. Exit codes:
+  0 every packet split (or none to split), 1 any packet failed, skipped or missing, 2 ConfigError.
+  train-splitter: 0, or 2 for DatasetError (no manifest or splits.jsonl, no train packets, fewer than 2
+  companies, one class, nothing scored out of fold). eval-split: 0, 1 if any test packet could not be read, 2
+  for a missing manifest.
+- diagnose-split (--packet ID ... | --oof) [--top N] [--method M] [--edgar-scan] (quorum.eval.split_diagnose).
+  --oof (the default way to look at errors): the train packets in splitter_oof.joblib, each scored by a model
+  that never saw its companies; rules from cached features, pairwise as p >= threshold, hybrid from the saved
+  veto/strong thresholds; the N packets (default 5) with the most boundary errors per method (rules, pairwise,
+  hybrid; --method llm is refused). The sidecar must match the model's trained_at and every packet must still
+  be a train packet of the same length, else DatasetError (retrain). --packet: manifest packets of any split
+  with the saved model; the report says "TEST SET - use sparingly" when a test packet is included and marks
+  train packets as in-sample. Per packet and method: true vs predicted starts and, for each false start and
+  missed start, the page (1-based, 0-based in brackets), the pairwise probability (n/a without a model), the
+  rules signals that fired, the footer (with its section prefix) and the first 3 top lines. Logged through
+  quorum.cli and written to project_root/reports/split_error_analysis.md. Exit codes: 0, 1 for an unknown
+  packet id, 2 for DatasetError (no manifest, stale packets, no usable model or sidecar).
+- EDGAR wrapper label leak (found in round 2, fixed in round 3): rendered exhibits started with the EDGAR SGML
+  wrapper printed as a line such as "EX-21 4 nke-20250531exhibit21.htm EX-21" (type, sequence, filename),
+  which a real mailroom PDF would not carry. The round-2 diagnose-split --edgar-scan found it on the first
+  page of 1013 of 1343 rendered documents: 85-100% of exhibits by type, 0% of 10-K/10-Q/8-K main documents, so
+  it marked document starts. Fixed at the source by strip_edgar_wrapper (RENDER_VERSION 2); every dataset file
+  must be re-rendered and the packets rebuilt, and a scan of the re-rendered output should find 0. The scan
+  (pattern ^(EX-\d+(\.\d+)?[A-Z]?|10-K|10-Q|8-K)(/A)?\s+\d+\s+\S+\.(htm|html|txt)\b per line, over
+  rendered.jsonl status ok, never the manifest) stays as a check: documents, documents whose first page has
+  it, pages, pages with it, by doc_type and ticker, in reports/edgar_header_artifact.json and
+  split_error_analysis.md. Re-rendered (round 3): 0 of 1345 documents and 0 of 31,197 pages.
+- Splitter results on real data (OOF = train-splitter validation; test = eval-split). Round 2, before the
+  EDGAR and footer fixes, so they include the leak: OOF F1 rules 0.853, pairwise 0.907, hybrid 0.912; test F1
+  rules 0.886, pairwise 0.707, hybrid 0.843 (test errors almost all MA and NKE body pages: running headers and
+  footers the old parser could not read, so a missing footer looked like a page-number break). Round-2
+  ablation per variant: not recorded (superseded by round 3). Round 3 (re-rendered, rebuilt; 224 packets,
+  34,389 packet pages): OOF F1 rules 0.840, pairwise 0.899, hybrid 0.900; variant b_context chosen, every
+  variant within 0.02 of the others. Round-3 test numbers are not recorded here. Round 4 (exhibit labels): OOF
+  F1 rules 0.911, pairwise 0.965 (P 0.985, R 0.946), hybrid 0.960; variant c_balanced chosen; singles exact
+  match 1.000.
+  Round 5 (final; 5 company folds, 142 packets scored out of fold, 23 cross-fold bundles left out): OOF F1 per
+  variant baseline 0.968, a_no_company 0.966, b_context 0.965, c_balanced 0.970, d_no_style 0.949; c_balanced
+  chosen (19 features); pairwise threshold 0.85, hybrid veto 0.50 / strong 0.99. OOF P / R / F1 / exact: rules
+  0.869 / 0.959 / 0.912 / 0.875; pairwise 0.980 / 0.961 / 0.970 / 0.940; hybrid 0.976 / 0.962 / 0.969 / 0.938.
+  Recommended (best OOF F1) and configured split.method: pairwise. Test, eval-split on the 59 test packets, run
+  once after the freeze, P / R / F1 / exact: rules 0.833 / 0.919 / 0.874 / 0.780; pairwise 0.935 / 0.901 /
+  0.918 / 0.852; hybrid 0.941 / 0.886 / 0.913 / 0.831 (pairwise by kind: full F1 0.925, exact 0.870; bundle F1
+  0.821, exact 0.667; single exact 1.000). The splitter is not changed based on these test numbers.
+- Splitter frozen after round 5: no further splitter changes from OOF diagnosis (features, rules, variants,
+  thresholds or method). The round-5 retrain is final; the test set was then evaluated once with eval-split
+  (after the freeze) and that result is reported as it is, with no change made in response to it.
+- Singles have no boundaries, so their boundary precision / recall / F1 is degenerate (1.0 when nothing is
+  predicted, 0.0 for any false start); exact match is the number reported for them.
+- Known limitations of the frozen splitter: exhibits with no text label on their first page (MRK award terms,
+  NVDA grant notices, COP's logo-only exhibit first pages), where only the other cues or the pairwise model can
+  find the start; INTC's non-standard 10-K layout; and in exhibit-index pages, a wrapped line that starts
+  with "Exhibit 4.6 to PepsiCo, Inc.'s Current Report ..." is read as an exhibit header (round-5 OOF: 3 false
+  starts in pkt_0129). Recorded, not fixed, because the splitter is frozen.
+- Test-set disclosure: test packets were diagnosed once in round 2 (diagnose-split on pkt_0092, 0093, 0112,
+  0113, 0114); in round 3 MA/NKE test pages were counted once to compare footer rules, and an earlier
+  25-packet comparison sampled FULL packets from both splits. The footer rule was then justified again on
+  train companies only. From round 3 on, errors are studied with diagnose-split --oof only; test packets are
+  used for the final eval-split numbers and nothing else.
 - Phase 6 -> 7 input contract: a document's extractions rows use field names company_name, form_type,
   period_end (text in raw_text, stripped; period_end strict ISO YYYY-MM-DD, anything else counts as missing;
   value NULL) and revenue, net_income, eps_diluted, total_assets, cash_and_equivalents, operating_cash_flow

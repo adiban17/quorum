@@ -124,7 +124,7 @@ def write_rendered_dataset(settings: Settings, sectors: dict[str, list[str]] | N
     """Write tiny PDFs and a rendered.jsonl for every company: a 10-K (2-page main, EX-21, EX-31.1),
     a 10-Q (main) and an 8-K (main, EX-99.1), all status ok. Returns the rows."""
     from quorum.simulator.files import doc_sort_key, write_jsonl
-    from quorum.simulator.render import rendered_path
+    from quorum.simulator.render import RENDER_VERSION, rendered_path
 
     filings = [
         ("10-K", 1, [("10-K", 1, 2), ("EX-21", 2, 1), ("EX-31.1", 3, 1)]),
@@ -161,6 +161,7 @@ def write_rendered_dataset(settings: Settings, sectors: dict[str, list[str]] | N
                             "page_count": pages,
                             "status": "ok",
                             "error": None,
+                            "render_version": RENDER_VERSION,
                         }
                     )
     write_jsonl(rendered_path(settings), rows, sort_key=doc_sort_key)

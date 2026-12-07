@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import html
 import logging
+import re
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +31,17 @@ from quorum.simulator.files import (
 logger = logging.getLogger(__name__)
 
 RENDERED_NAME = "rendered.jsonl"
-RENDER_FIELDS: tuple[str, ...] = (*CATALOG_FIELDS, "pdf_path", "page_count", "status", "error")
+# 2: the leading EDGAR SGML wrapper (<DOCUMENT>, <TYPE>, ... <TEXT>) is stripped before rendering.
+RENDER_VERSION = 2
+RENDER_FIELDS: tuple[str, ...] = (
+    *CATALOG_FIELDS,
+    "pdf_path",
+    "page_count",
+    "status",
+    "error",
+    "render_version",
+)
+RENDER_OPTIONAL: dict[str, Any] = {"render_version": None}  # rows written before version 2 lack it
 
 STATUS_OK = "ok"
 STATUS_TOO_LONG = "skipped_too_long"
@@ -84,6 +96,32 @@ def text_to_html(text: str) -> str:
     )
 
 
+_BOM = b"\xef\xbb\xbf"
+# <TEXT> also takes the one line break after it, so the document comes back exactly as it sat inside.
+_WRAPPER_TAG = re.compile(
+    rb"\s*<DOCUMENT>|\s*<TEXT>(?:\r?\n)?|\s*<(?:TYPE|SEQUENCE|FILENAME|DESCRIPTION)>[^\r\n<]*", re.IGNORECASE
+)
+_WRAPPER_END = re.compile(rb"</(?:TEXT|DOCUMENT)>\Z", re.IGNORECASE)
+
+
+def strip_edgar_wrapper(data: bytes) -> bytes:
+    """Remove the EDGAR SGML wrapper around a filing document: the leading <DOCUMENT>, <TYPE>, <SEQUENCE>,
+    <FILENAME>, <DESCRIPTION> (each with its inline value) and <TEXT> tags, and the closing </TEXT> and
+    </DOCUMENT> at the very end. Only those tags are removed; a file that does not start with them comes back
+    unchanged. Rendered, the wrapper printed a line such as "EX-21 4 file.htm EX-21" on exhibit first
+    pages."""
+    body = data.removeprefix(_BOM)
+    pos = 0
+    while match := _WRAPPER_TAG.match(body, pos):
+        pos = match.end()
+    if pos == 0:
+        return data
+    body = body[pos:]
+    while match := _WRAPPER_END.search(body.rstrip()):
+        body = body.rstrip()[: match.start()]
+    return body.rstrip()
+
+
 def count_pages(data: bytes) -> int:
     """Page count of PDF bytes. Raises ValueError if they are not a PDF with at least one page."""
     try:
@@ -107,12 +145,20 @@ def existing_page_count(path: Path) -> int | None:
         return None
 
 
-def _render_page(page: Page, raw_path: Path) -> bytes:
-    """Load an .htm/.html file (or wrapped .txt) into page and print it to PDF bytes."""
+def _render_page(page: Page, raw_path: Path, scratch_dir: Path) -> bytes:
+    """Load an .htm/.html file (or wrapped .txt) into page, without its EDGAR wrapper, and print it to PDF.
+
+    A wrapped HTML file is written stripped to scratch_dir under the same name and loaded from there."""
+    raw = raw_path.read_bytes()
+    data = strip_edgar_wrapper(raw)
     if raw_path.suffix.lower() in HTML_SUFFIXES:
-        page.goto(raw_path.as_uri(), wait_until="load", timeout=GOTO_TIMEOUT_MS)
+        source = raw_path
+        if data != raw:
+            source = scratch_dir / raw_path.name
+            source.write_bytes(data)
+        page.goto(source.as_uri(), wait_until="load", timeout=GOTO_TIMEOUT_MS)
     else:
-        text = raw_path.read_bytes().decode("utf-8", errors="replace")
+        text = data.decode("utf-8", errors="replace")
         page.set_content(text_to_html(text), wait_until="load", timeout=GOTO_TIMEOUT_MS)
     return page.pdf(**PDF_OPTIONS)
 
@@ -126,6 +172,7 @@ class _Browser:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self._page: Page | None = None
+        self._scratch: tempfile.TemporaryDirectory[str] | None = None
         self._uses = 0
         self.blocked = 0
         self.pages_opened = 0
@@ -160,8 +207,10 @@ class _Browser:
             self.pages_opened += 1
             self._uses = 0
         self._uses += 1
+        if self._scratch is None:
+            self._scratch = tempfile.TemporaryDirectory(prefix="quorum-render-")
         try:
-            return _render_page(self._page, raw_path)
+            return _render_page(self._page, raw_path, Path(self._scratch.name))
         except Exception:
             self.discard_page()  # a timed-out or crashed page is never reused
             raise
@@ -188,15 +237,22 @@ class _Browser:
             except Exception:
                 logger.debug("Ignoring error while stopping Playwright", exc_info=True)
         self._playwright = self._browser = self._context = None
+        if self._scratch is not None:
+            self._scratch.cleanup()
+            self._scratch = None
 
 
 # --------------------------------------------------------------------------- per row
 
 
-def _process_row(row: Row, settings: Settings, browser: _Browser, result: RenderResult) -> Row:
+def _process_row(
+    row: Row, settings: Settings, browser: _Browser, result: RenderResult, previous_version: int | None
+) -> Row:
+    """Render (or copy) one document. A PDF already on disk is reused only if its previous rendered.jsonl
+    row is at RENDER_VERSION; older or unknown renders are redone."""
     relative = pdf_relative_path(row)
     target = settings.paths.pdf_dir / relative
-    pages = existing_page_count(target)
+    pages = existing_page_count(target) if previous_version == RENDER_VERSION else None
     if pages is not None:
         result.existing += 1
     else:
@@ -223,6 +279,7 @@ def _process_row(row: Row, settings: Settings, browser: _Browser, result: Render
         "page_count": pages,
         "status": STATUS_TOO_LONG if too_long else STATUS_OK,
         "error": None,
+        "render_version": RENDER_VERSION,
     }
 
 
@@ -234,20 +291,21 @@ def render_catalog(
 ) -> RenderResult:
     """Render every catalog document (or just `only` tickers) to PDF and write rendered.jsonl.
 
-    Valid PDFs already on disk are reused. One failed document never stops the run; a browser that cannot
-    start does. Without `only` rendered.jsonl is rewritten; with `only` those tickers' lines are replaced.
+    Valid PDFs already on disk are reused only if their previous rendered.jsonl row is at RENDER_VERSION.
+    One failed document never stops the run; a browser that cannot start does. Without `only` rendered.jsonl
+    is rewritten; with `only` those tickers' lines are replaced and every other line (and version) is kept.
     """
     catalog = require_jsonl(catalog_path(settings), CATALOG_FIELDS, "download")
     out_path = rendered_path(settings)
-    existing_rows: list[Row] = []
     rows = catalog
     if only is not None:
         wanted = normalise_tickers(only)
         unknown = sorted(wanted - {r["ticker"] for r in catalog})
         if unknown:
             raise UniverseError(f"Not in the catalog ({catalog_path(settings)}): {', '.join(unknown)}")
-        existing_rows = read_jsonl(out_path, RENDER_FIELDS)  # a bad file fails before any work
         rows = [r for r in catalog if r["ticker"] in wanted]
+    existing_rows = read_jsonl(out_path, RENDER_FIELDS, RENDER_OPTIONAL)  # a bad file fails before any work
+    previous = {r["pdf_path"]: r["render_version"] for r in existing_rows if r["pdf_path"]}
 
     result = RenderResult(total=len(rows))
     out: list[Row] = []
@@ -255,7 +313,7 @@ def render_catalog(
     try:
         for index, row in enumerate(rows, start=1):
             try:
-                record = _process_row(row, settings, browser, result)
+                record = _process_row(row, settings, browser, result, previous.get(pdf_relative_path(row)))
             except BrowserLaunchError:
                 raise
             except Exception as exc:  # one document must never stop the run
@@ -274,6 +332,7 @@ def render_catalog(
                     "page_count": None,
                     "status": STATUS_FAILED,
                     "error": f"{type(exc).__name__}: {exc}",
+                    "render_version": RENDER_VERSION,
                 }
             if record["status"] == STATUS_FAILED:
                 result.failed += 1

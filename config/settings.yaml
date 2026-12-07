@@ -11,6 +11,9 @@ paths:
   packets_dir: data/packets
   eml_outbox_dir: data/eml_outbox
   inbox_dir: data/inbox
+  processed_dir: data/processed    # split documents: <packet_id>/<doc_index>.pdf
+  models_dir: models
+  features_dir: data/features      # cached page features per packet sha256 (training / evaluation)
   sector_map: config/sector_map.csv
   analysts_csv: config/analysts.csv
 
@@ -36,6 +39,10 @@ ingest:
   max_zip_files: 50                # zips with more entries are rejected
   max_zip_mb: 200                  # zips over this uncompressed size (MiB) are rejected
   max_pdf_pages: 400               # longer PDFs become FAILED packets
+
+split:
+  method: pairwise                 # rules | pairwise | hybrid | llm
+  cv_folds: 5                      # train-splitter: company folds (sector-stratified) for validation
 
 reconcile:
   match_threshold: 92              # token_sort_ratio (0-100) at or above: MATCHED
