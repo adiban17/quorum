@@ -207,3 +207,72 @@
   zips are recorded data, not run failures); 1 when an email failed and was rolled back or the IMAP source
   failed (SourceError); 2 for ConfigError (missing IMAP_HOST / MAIL_USER / MAIL_APP_PASSWORD, inbox_dir
   outside data_dir).
+- Manifest rule: training and evaluation need ground-truth boundaries, so both live in quorum.eval (the only
+  package allowed to read manifest.jsonl): quorum.eval.split_data loads it through dataset_stats.load_manifest,
+  and train_splitter / split_eval use split_data. Pipeline code (quorum.split, quorum.pipeline) never reads it,
+  never imports quorum.eval, and never mentions the manifest; tests/test_manifest_isolation.py checks this.
+- Split settings: paths.processed_dir (data/processed, must be inside data_dir, else ConfigError),
+  paths.models_dir (models), paths.features_dir (data/features); split.method rules | pairwise | llm
+  (default pairwise), split.validation_fraction (0.2, share of train companies held out to tune the threshold).
+- Page features (quorum.pdfutils.pages): one page.get_text("dict") pass per page; lines rebuilt from spans in
+  block order. top_lines = first 12 non-empty lines, bottom_lines = last 3; largest_font_text = non-blank spans
+  within 0.5pt of the largest size (max 200 chars); char_count = non-whitespace characters; digit_ratio =
+  digits / char_count. footer_page_number checks the bottom lines from the last one up for "12", "Page 12",
+  "Page 12 of 40", "- 12 -" (1-9999). A blank page has empty text and zero/None features.
+- Splitter protocol (quorum.split.base): predict_starts(pages) returns 0-based starts, sorted, unique, always
+  with 0 (empty for no pages), via normalise_starts; method is what actually ran and is stored as
+  documents.split_method (a splitter that fell back reports "rules"). starts_to_ranges gives 0-based inclusive
+  ranges. write_documents writes out_dir/<n>.pdf (n 1-based) with insert_pdf, garbage=3, deflate=True,
+  no_new_id=True, through write_atomic.
+- Rules (quorum.split.rules): a page starts a document when it has a start cue and no veto. Cues: exhibit
+  header ^EXHIBIT\s+\d+(\.\d+)?[A-Z]?\b(?!\s*INDEX) in the top 3 lines; cover page ("SECURITIES AND EXCHANGE
+  COMMISSION" and FORM 10-K/10-Q/8-K within the first 15 non-empty lines); press release ("FOR IMMEDIATE
+  RELEASE" in the top lines, or one top line with "reports" and "quarter"/"results"); certification
+  ("CERTIFICATION PURSUANT TO" / "CERTIFICATION OF" in the top lines); footer number 1 after a footer > 1.
+  Vetoes: "EXHIBIT INDEX" / "INDEX TO EXHIBITS" in the top lines, fewer than 30 non-whitespace characters,
+  "intentionally left blank", a top-3 line that is SIGNATURE(S). Page 0 is always a start.
+- Pairwise features (quorum.split.pairwise.FEATURE_NAMES, for page i and page i-1): every rules signal of page
+  i (0/1), tf-idf cosine with the previous page (rows are L2-normalised, so the dot product), footer
+  continuity (cur == prev + 1), char ratio (cur+1)/(prev+1), digit_ratio difference, largest font size,
+  uppercase share of the top lines, first top line changed (lowercased, digits stripped).
+- Splitter model: models_dir/splitter.joblib is a dict {version, vectorizer, model, threshold, feature_names,
+  trained_at}, written atomically. PairwiseSplitter.load raises FileNotFoundError, or SplitterModelError for an
+  unreadable file, another version or other feature names. Page i starts a document when
+  predict_proba >= threshold.
+- get_splitter(settings): rules -> RulesSplitter; pairwise -> PairwiseSplitter, or RulesSplitter with one
+  WARNING when the model is missing or unusable; llm -> LlmSplitter. The CLI builds one splitter per run.
+- LLM: quorum.llm.provider.get_provider returns None for LLM_PROVIDER=none, and for any other name (none is
+  implemented yet) with a WARNING. LlmSplitter without a provider logs one WARNING when built and returns the
+  rules output (method "rules"). With a provider: windows of 6 pages stepping by 5 (overlap 1; the overlap page
+  is context, its decision belongs to the previous window), first 25 lines per page labelled Page 1..6, reply
+  {"starts": [window-local page numbers]}; a window that raises or answers in another shape uses the rules
+  starts for its own pages with a WARNING.
+- Feature cache: features_dir/<packet sha256>.joblib = {version, pages}; another version or an unreadable file
+  is recomputed and rewritten atomically. Only quorum.eval uses it; split_packet always extracts features.
+- train-splitter: train packets from the manifest; companies = tickers of their documents, sorted, shuffled
+  with Random(dataset.seed); the first max(1, round(validation_fraction * n)) are held out (at least 2
+  companies needed, at least 1 left to fit). A packet with any held-out company is validation, so no held-out
+  page is fitted. Fit TfidfVectorizer(sublinear_tf, max_features 20000, english stop words) on the fit pages and
+  GradientBoostingClassifier(random_state=seed) on page pairs (label: page i starts a document); tune the
+  threshold over 0.05..0.95 step 0.01 for micro boundary F1 on validation (ties: closest to 0.5); refit
+  vectoriser and model on all train packets and save with the tuned threshold.
+- Split metrics (quorum.eval.metrics): boundaries are starts except page 0, counted micro over packets.
+  Precision is 1 when nothing is predicted, recall 1 when there is nothing to find, F1 0 when P + R = 0.
+  Exact match = true documents whose (start, end) is predicted / true documents.
+- eval-split: test packets only; methods rules, pairwise if the model loads, llm if get_provider returns one.
+  Per method: overall and per-kind precision / recall / F1, exact match, seconds per packet (predict_starts only,
+  features cached), and up to 5 worst packets (false + missed starts, then packet_id). Writes
+  project_root/reports/split_eval.json. A packet that cannot be read is listed as an error and skipped.
+- split_packet(session, packet_id, settings, splitter=None): only RECEIVED or SPLIT packets (others are
+  "skipped", unknown ids "missing", no event). Writes a STARTED event, then reads features, predicts and writes
+  the documents into a staging folder processed_dir/.<id>-*. Any error there removes the staging folder, sets
+  the packet FAILED with error "split: <Type>: <message>" and current_stage "split", writes a FAILED event with
+  duration_ms and returns without raising; earlier documents and files stay. On success the packet's documents
+  are deleted (the database cascade does the rest), the staging folder replaces processed_dir/<id>/, Document
+  rows get 1-based doc_index / start_page / end_page and the data_dir-relative path, the packet becomes SPLIT
+  (error cleared) and an OK event records "<n> documents (<method>)" and duration_ms. It flushes and never
+  commits. ConfigError (processed_dir outside data_dir) and database errors propagate.
+- split CLI: split --packet ID ... | --all (every RECEIVED packet), one transaction per packet. Exit codes:
+  0 every packet split (or none to split), 1 any packet failed, skipped or missing, 2 ConfigError.
+  train-splitter: 0, or 2 for DatasetError (no manifest, no train packets, fewer than 2 companies, one class).
+  eval-split: 0, 1 if any test packet could not be read, 2 for a missing manifest.

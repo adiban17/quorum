@@ -1,4 +1,4 @@
-"""Command-line entry point: sec-sync, build-dataset, send-emails, ingest, worker, eval and more."""
+"""Command-line entry point: sec-sync, build-dataset, send-emails, ingest, split, train and eval-split."""
 
 from __future__ import annotations
 
@@ -13,13 +13,16 @@ from sqlalchemy import Engine, distinct, func, select
 from sqlalchemy.orm import Session
 
 from quorum.config import ConfigError, Settings, get_settings
-from quorum.db.models import Company, SecFiling, XbrlFact
+from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
-from quorum.db.status import EmailSource
+from quorum.db.status import EmailSource, PacketStatus
 from quorum.eval.dataset_stats import compute_stats, format_stats
+from quorum.eval.split_eval import evaluate_split, format_split_eval
+from quorum.eval.train_splitter import format_train_result, train_splitter
 from quorum.ingest.run import IngestSummary, run_ingest
 from quorum.ingest.sources import EmlFolderSource, ImapSource, MailSource, SourceError
 from quorum.logging_setup import setup_logging
+from quorum.pipeline.stages import OUTCOME_FAILED, OUTCOME_SPLIT, SplitOutcome, split_packet
 from quorum.sec.client import SecClient
 from quorum.sec.facts import load_field_concept_map, sync_facts
 from quorum.sec.registry import UniverseError, load_registry, mark_universe
@@ -37,6 +40,7 @@ from quorum.simulator.packets import (
     build_packets,
 )
 from quorum.simulator.render import RenderResult, render_catalog
+from quorum.split import check_processed_dir, get_splitter
 
 # Not __name__: under `python -m quorum.cli` that is "__main__", and the console filter only shows
 # INFO from "quorum.cli". Progress callbacks (_render_progress) log through this same logger.
@@ -336,6 +340,85 @@ def _cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_FAILURES if summary.failures else EXIT_OK
 
 
+# --------------------------------------------------------------------------- splitting
+
+
+def _packet_progress(verb: str) -> Callable[[int, int], None]:
+    def report(done: int, total: int) -> None:
+        logger.info("%s: %d/%d packets", verb, done, total)
+
+    return report
+
+
+def _cmd_train_splitter(args: argparse.Namespace, settings: Settings) -> int:
+    result = train_splitter(settings, progress=_packet_progress("train-splitter features"))
+    _log_lines(format_train_result(result))
+    return EXIT_OK
+
+
+def _cmd_eval_split(args: argparse.Namespace, settings: Settings) -> int:
+    result = evaluate_split(settings, progress=_packet_progress("eval-split features"))
+    _log_lines(format_split_eval(result))
+    return EXIT_FAILURES if result.errors else EXIT_OK
+
+
+def format_split_summary(outcomes: Sequence[SplitOutcome], method: str) -> list[str]:
+    split = [o for o in outcomes if o.outcome == OUTCOME_SPLIT]
+    others = [o for o in outcomes if o.outcome != OUTCOME_SPLIT]
+    failed = sum(1 for o in others if o.outcome == OUTCOME_FAILED)
+    lines = [
+        (
+            f"split ({method}): {len(outcomes)} packets, {len(split)} split into "
+            f"{sum(o.documents for o in split)} documents, {failed} failed, "
+            f"{len(others) - failed} skipped or missing"
+        )
+    ]
+    lines += [f"  packet {o.packet_id}: {o.outcome}: {o.message}" for o in others]
+    return lines
+
+
+def run_split(
+    settings: Settings, engine: Engine, packet_ids: Sequence[int] | None = None
+) -> list[SplitOutcome]:
+    """Split the given packets (None = every RECEIVED packet), one transaction per packet."""
+    check_processed_dir(settings)
+    init_db(engine)
+    if packet_ids is None:
+        with get_session(engine) as session:
+            packet_ids = list(
+                session.scalars(
+                    select(Packet.id).where(Packet.status == PacketStatus.RECEIVED).order_by(Packet.id)
+                )
+            )
+    splitter = get_splitter(settings)
+    outcomes = []
+    for index, packet_id in enumerate(packet_ids, start=1):
+        with get_session(engine) as session:
+            outcome = split_packet(session, packet_id, settings, splitter)
+        outcomes.append(outcome)
+        if outcome.outcome == OUTCOME_SPLIT:
+            detail = f"{outcome.documents} documents"
+        else:
+            detail = f"{outcome.outcome.upper()}: {outcome.message}"
+        logger.info("[%d/%d] packet %s: %s", index, len(packet_ids), packet_id, detail)
+    return outcomes
+
+
+def _cmd_split(args: argparse.Namespace, settings: Settings) -> int:
+    outcomes = run_split(settings, get_engine(), None if args.all else args.packet)
+    if not outcomes:
+        logger.info("split: no RECEIVED packets to split")
+        return EXIT_OK
+    method = get_splitter_method(outcomes, settings)
+    _log_lines(format_split_summary(outcomes, method))
+    return EXIT_OK if all(o.outcome == OUTCOME_SPLIT for o in outcomes) else EXIT_FAILURES
+
+
+def get_splitter_method(outcomes: Sequence[SplitOutcome], settings: Settings) -> str:
+    """The method that actually ran (after any fallback), else the configured one."""
+    return next((o.method for o in outcomes if o.method), settings.split.method)
+
+
 def _non_negative_int(text: str) -> int:
     value = int(text)
     if value < 0:
@@ -405,6 +488,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     stats = commands.add_parser("dataset-stats", help="Packet statistics and manifest validation.")
     stats.set_defaults(handler=_cmd_dataset_stats)
+
+    train = commands.add_parser("train-splitter", help="Train the pairwise splitter on the train packets.")
+    train.set_defaults(handler=_cmd_train_splitter)
+
+    evaluate = commands.add_parser(
+        "eval-split", help="Evaluate every available splitter on the test packets."
+    )
+    evaluate.set_defaults(handler=_cmd_eval_split)
+
+    split = commands.add_parser("split", help="Split packets into documents.")
+    which = split.add_mutually_exclusive_group(required=True)
+    which.add_argument(
+        "--packet", nargs="+", type=_positive_int, metavar="ID", help="Packet ids to (re-)split."
+    )
+    which.add_argument("--all", action="store_true", help="Every RECEIVED packet in the database.")
+    split.set_defaults(handler=_cmd_split)
     return parser
 
 

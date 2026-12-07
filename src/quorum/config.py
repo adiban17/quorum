@@ -6,7 +6,7 @@ import logging
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
@@ -36,6 +36,9 @@ class PathsSettings(BaseModel):
     packets_dir: Path = Path("data/packets")
     eml_outbox_dir: Path = Path("data/eml_outbox")
     inbox_dir: Path = Path("data/inbox")
+    processed_dir: Path = Path("data/processed")
+    models_dir: Path = Path("models")
+    features_dir: Path = Path("data/features")
 
     def resolved_against(self, root: Path) -> PathsSettings:
         """Return a copy with every relative path made absolute under root."""
@@ -103,6 +106,14 @@ class IngestSettings(BaseModel):
     max_pdf_pages: int = Field(400, ge=1)
 
 
+SplitMethod = Literal["rules", "pairwise", "llm"]
+
+
+class SplitSettings(BaseModel):
+    method: SplitMethod = "pairwise"
+    validation_fraction: float = Field(0.2, gt=0, lt=1)  # share of train companies held out for tuning
+
+
 class Settings(BaseSettings):
     """Secrets come from .env (or the environment); structure comes from settings.yaml."""
 
@@ -127,6 +138,7 @@ class Settings(BaseSettings):
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)
     mail: MailSettings = Field(default_factory=MailSettings)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
+    split: SplitSettings = Field(default_factory=SplitSettings)
 
     @field_validator("sec_user_agent")
     @classmethod
