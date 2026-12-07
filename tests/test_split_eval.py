@@ -93,13 +93,14 @@ def test_evaluate_split_writes_the_report(sec_settings: Settings) -> None:
     assert result.report_path == sec_settings.project_root / "reports" / "split_eval.json"
     report = json.loads(result.report_path.read_text())
     assert report["packets"] == 1 and report["packet_errors"] == 1
-    assert set(report["methods"]) == {"rules", "pairwise"}  # no LLM provider configured
+    assert set(report["methods"]) == {"rules", "pairwise", "hybrid"}  # no LLM provider configured
     assert report["methods"]["rules"]["overall"]["f1"] == 1.0
     assert report["methods"]["pairwise"]["overall"]["exact_match"] == 1.0
     assert result.errors and result.errors[0].startswith("pkt_0005")
     lines = format_split_eval(result)
     assert any(line.strip().startswith("rules") for line in lines)
     assert any("worst pairwise: none" in line for line in lines)
+    assert report["methods"]["hybrid"]["overall"]["f1"] == 1.0
 
 
 def test_evaluate_split_without_model_uses_rules_only(sec_settings: Settings) -> None:

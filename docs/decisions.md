@@ -212,13 +212,16 @@
   and train_splitter / split_eval use split_data. Pipeline code (quorum.split, quorum.pipeline) never reads it,
   never imports quorum.eval, and never mentions the manifest; tests/test_manifest_isolation.py checks this.
 - Split settings: paths.processed_dir (data/processed, must be inside data_dir, else ConfigError),
-  paths.models_dir (models), paths.features_dir (data/features); split.method rules | pairwise | llm
-  (default pairwise), split.validation_fraction (0.2, share of train companies held out to tune the threshold).
+  paths.models_dir (models), paths.features_dir (data/features); split.method rules | pairwise | hybrid | llm
+  (default pairwise), split.cv_folds (5, company folds for train-splitter validation; replaced
+  validation_fraction, whose single random hold-out of 6 companies was mostly energy and utilities).
 - Page features (quorum.pdfutils.pages): one page.get_text("dict") pass per page; lines rebuilt from spans in
   block order. top_lines = first 12 non-empty lines, bottom_lines = last 3; largest_font_text = non-blank spans
   within 0.5pt of the largest size (max 200 chars); char_count = non-whitespace characters; digit_ratio =
-  digits / char_count. footer_page_number checks the bottom lines from the last one up for "12", "Page 12",
-  "Page 12 of 40", "- 12 -" (1-9999). A blank page has empty text and zero/None features.
+  digits / char_count. footer_page_number is read only from the lowest text row (lines whose top is within 2pt
+  of the lowest), and only if that row starts in the bottom 10% of the page; its lines are tried right to left
+  for "12", "Page 12", "Page 12 of 40", "- 12 -" (1-9999). Numbers ending a table higher up never count (they
+  fired false page_reset signals on real data). A blank page has empty text and zero/None features.
 - Splitter protocol (quorum.split.base): predict_starts(pages) returns 0-based starts, sorted, unique, always
   with 0 (empty for no pages), via normalise_starts; method is what actually ran and is stored as
   documents.split_method (a splitter that fell back reports "rules"). starts_to_ranges gives 0-based inclusive
@@ -231,38 +234,62 @@
   ("CERTIFICATION PURSUANT TO" / "CERTIFICATION OF" in the top lines); footer number 1 after a footer > 1.
   Vetoes: "EXHIBIT INDEX" / "INDEX TO EXHIBITS" in the top lines, fewer than 30 non-whitespace characters,
   "intentionally left blank", a top-3 line that is SIGNATURE(S). Page 0 is always a start.
-- Pairwise features (quorum.split.pairwise.FEATURE_NAMES, for page i and page i-1): every rules signal of page
-  i (0/1), tf-idf cosine with the previous page (rows are L2-normalised, so the dot product), footer
+- Pairwise features (quorum.split.pairwise, for page i and page i-1): BASE_FEATURES = every rules signal of
+  page i (0/1), tf-idf cosine with the previous page (rows are L2-normalised, so the dot product), footer
   continuity (cur == prev + 1), char ratio (cur+1)/(prev+1), digit_ratio difference, largest font size,
-  uppercase share of the top lines, first top line changed (lowercased, digits stripped).
-- Splitter model: models_dir/splitter.joblib is a dict {version, vectorizer, model, threshold, feature_names,
-  trained_at}, written atomically. PairwiseSplitter.load raises FileNotFoundError, or SplitterModelError for an
-  unreadable file, another version or other feature names. Page i starts a document when
-  predict_proba >= threshold.
-- get_splitter(settings): rules -> RulesSplitter; pairwise -> PairwiseSplitter, or RulesSplitter with one
-  WARNING when the model is missing or unusable; llm -> LlmSplitter. The CLI builds one splitter per run.
+  uppercase share of the top lines, first top line changed (lowercased, digits stripped). CONTEXT_FEATURES =
+  prev_rules_start and next_rules_start (the rules' start decision for pages i-1 and i+1; page 0 counts as a
+  start, past the end as 0). A Variant picks BASE_FEATURES minus drop, plus the context features if context,
+  and balanced (class-balanced sample_weight, n / (2 * class count)).
+- Splitter model: models_dir/splitter.joblib is bundle version 2, a dict {version, variant, feature_names,
+  vectorizer (None when tfidf_cosine is not used), model, threshold, veto_threshold, strong_threshold,
+  validation (OOF metrics and recommended method), trained_at}, written atomically. load_bundle raises
+  FileNotFoundError, or SplitterModelError for an unreadable file, any other version (the phase 4 version 1
+  included), unknown feature names, or tfidf_cosine without a vectoriser. Page i starts a document for pairwise
+  when predict_proba >= threshold.
+- get_splitter(settings): rules -> RulesSplitter; pairwise / hybrid -> PairwiseSplitter / HybridSplitter
+  from the bundle, or RulesSplitter with one WARNING when the model is missing or unusable (old bundles
+  included); llm -> LlmSplitter. The CLI builds one splitter per run.
 - LLM: quorum.llm.provider.get_provider returns None for LLM_PROVIDER=none, and for any other name (none is
   implemented yet) with a WARNING. LlmSplitter without a provider logs one WARNING when built and returns the
   rules output (method "rules"). With a provider: windows of 6 pages stepping by 5 (overlap 1; the overlap page
   is context, its decision belongs to the previous window), first 25 lines per page labelled Page 1..6, reply
   {"starts": [window-local page numbers]}; a window that raises or answers in another shape uses the rules
   starts for its own pages with a WARNING.
-- Feature cache: features_dir/<packet sha256>.joblib = {version, pages}; another version or an unreadable file
-  is recomputed and rewritten atomically. Only quorum.eval uses it; split_packet always extracts features.
-- train-splitter: train packets from the manifest; companies = tickers of their documents, sorted, shuffled
-  with Random(dataset.seed); the first max(1, round(validation_fraction * n)) are held out (at least 2
-  companies needed, at least 1 left to fit). A packet with any held-out company is validation, so no held-out
-  page is fitted. Fit TfidfVectorizer(sublinear_tf, max_features 20000, english stop words) on the fit pages and
-  GradientBoostingClassifier(random_state=seed) on page pairs (label: page i starts a document); tune the
-  threshold over 0.05..0.95 step 0.01 for micro boundary F1 on validation (ties: closest to 0.5); refit
-  vectoriser and model on all train packets and save with the tuned threshold.
+- Feature cache: features_dir/<packet sha256>.joblib = {version, pages}, FEATURES_VERSION 2 (the footer rule
+  changed); another version or an unreadable file is recomputed and rewritten atomically. Only quorum.eval uses
+  it; split_packet always extracts features.
+- train-splitter validation: grouped 5-fold (split.cv_folds) by company, stratified by sector from
+  splits.jsonl: per sector (sorted; missing = Unknown) the sorted tickers are shuffled with Random(dataset.seed)
+  and dealt round-robin with one counter across sectors (k = min(cv_folds, companies); at least 2 companies).
+  In fold k a packet is fitted only if none of its companies is in fold k; its out-of-fold (OOF) probabilities
+  come only from the fold that holds all of its companies. Bundles whose companies span folds are never scored
+  (counted in the log and in split_ablation.json), so no packet is scored by a model that saw one of its
+  companies. Every choice below is made on OOF scores, never on test; the chosen variant is then refit on all
+  train packets (TfidfVectorizer sublinear_tf, max_features 20000, english stop words, if the variant uses
+  tfidf; GradientBoostingClassifier(random_state=seed)) and saved.
+- train-splitter ablation: variants baseline, (a) a_no_company (drop tfidf_cosine, first_line_changed),
+  (b) b_context (add prev/next rules_start), (c) c_balanced (sample_weight), (d) d_no_style (drop
+  top_upper_share, largest_font_size: on real data top_upper_share made all-caps body headings look like
+  starts). Then a greedy combination: from baseline, add the changes that beat it, largest gain first, keeping
+  each only if OOF F1 improves. Each variant tunes its own threshold over 0.05..0.95 (best micro boundary F1,
+  ties closest to 0.5); the variant with the best OOF F1 is kept (ties: the earlier, simpler one). The table goes
+  to project_root/reports/split_ablation.json.
+- Hybrid (quorum.split.hybrid): page i starts a document when (the rules call it a start and p_i >=
+  veto_threshold) or p_i >= strong_threshold, p_i being the chosen variant's probability; page 0 always starts.
+  Tuned on the OOF probabilities over veto 0.00..0.50 x strong 0.80..0.99 (step 0.01) for micro boundary F1;
+  ties go to the setting closest to the rules alone (higher strong, then lower veto).
+- Method choice: train-splitter reports rules, pairwise and hybrid on the same OOF packets (overall and per
+  kind: precision, recall, F1, exact match) and recommends the best OOF F1 (ties: rules, then pairwise, then
+  hybrid). It never edits settings.yaml; split.method is changed by hand.
 - Split metrics (quorum.eval.metrics): boundaries are starts except page 0, counted micro over packets.
   Precision is 1 when nothing is predicted, recall 1 when there is nothing to find, F1 0 when P + R = 0.
   Exact match = true documents whose (start, end) is predicted / true documents.
-- eval-split: test packets only; methods rules, pairwise if the model loads, llm if get_provider returns one.
-  Per method: overall and per-kind precision / recall / F1, exact match, seconds per packet (predict_starts only,
-  features cached), and up to 5 worst packets (false + missed starts, then packet_id). Writes
-  project_root/reports/split_eval.json. A packet that cannot be read is listed as an error and skipped.
+- eval-split: test packets only; methods rules, pairwise and hybrid if the model loads, llm if get_provider
+  returns one. Per method: overall and per-kind precision / recall / F1, exact match, seconds per packet
+  (predict_starts only, features cached), and up to 5 worst packets (false + missed starts, then packet_id).
+  Writes project_root/reports/split_eval.json. A packet that cannot be read is listed as an error and skipped.
+  It is for reporting only; no threshold or method is chosen from it.
 - split_packet(session, packet_id, settings, splitter=None): only RECEIVED or SPLIT packets (others are
   "skipped", unknown ids "missing", no event). Writes a STARTED event, then reads features, predicts and writes
   the documents into a staging folder processed_dir/.<id>-*. Any error there removes the staging folder, sets
@@ -274,5 +301,23 @@
   commits. ConfigError (processed_dir outside data_dir) and database errors propagate.
 - split CLI: split --packet ID ... | --all (every RECEIVED packet), one transaction per packet. Exit codes:
   0 every packet split (or none to split), 1 any packet failed, skipped or missing, 2 ConfigError.
-  train-splitter: 0, or 2 for DatasetError (no manifest, no train packets, fewer than 2 companies, one class).
-  eval-split: 0, 1 if any test packet could not be read, 2 for a missing manifest.
+  train-splitter: 0, or 2 for DatasetError (no manifest or splits.jsonl, no train packets, fewer than 2
+  companies, one class, nothing scored out of fold). eval-split: 0, 1 if any test packet could not be read, 2
+  for a missing manifest.
+- diagnose-split --packet ID ... [--method M] [--edgar-scan] (quorum.eval.split_diagnose): manifest packets of
+  any split, cached features, the given method or every available one. Per packet and method: true vs
+  predicted starts and, for each false start and missed start, the page (1-based, 0-based in brackets), the
+  pairwise probability (n/a without a model), the rules signals that fired, the footer number and the first 3
+  top lines. Logged through quorum.cli and written to project_root/reports/split_error_analysis.md. Exit codes:
+  0, 1 for an unknown packet id, 2 for DatasetError (no manifest; --method pairwise/hybrid without a usable
+  model).
+- EDGAR wrapper lines are a known dataset artifact: rendered EDGAR documents can start with a line such as
+  "EX-21 4 nke-20250531exhibit21.htm EX-21" (type, sequence, filename), which a real mailroom PDF would not
+  carry. No splitter uses it as a cue. diagnose-split --edgar-scan counts it over rendered.jsonl (status ok,
+  never the manifest) with ^(EX-\d+(\.\d+)?[A-Z]?|10-K|10-Q|8-K)(/A)?\s+\d+\s+\S+\.(htm|html|txt)\b per line:
+  documents, documents whose first page has it, pages, pages with it, by doc_type and by ticker, saved to
+  reports/edgar_header_artifact.json and included in split_error_analysis.md. The dataset is unchanged.
+  Counts: <to fill after real run>.
+- Splitter results on real data (OOF = train-splitter validation; test = eval-split):
+  ablation (OOF F1 per variant, chosen variant, thresholds): <to fill after real run>;
+  rules / pairwise / hybrid OOF F1: <to fill after real run>; test F1: <to fill after real run>.

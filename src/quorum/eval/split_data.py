@@ -21,7 +21,7 @@ from quorum.split.base import Range
 
 logger = logging.getLogger(__name__)
 
-FEATURES_VERSION = 1
+FEATURES_VERSION = 2  # 2: footer number only from the lowest row in the bottom 10%
 PROGRESS_EVERY = 10
 
 ProgressFn = Callable[[int, int], None]  # (packets done, total)
@@ -43,11 +43,12 @@ class EvalPacket:
         return [start for start, _end in self.true_ranges]
 
 
-def load_split_packets(settings: Settings, split: str) -> list[EvalPacket]:
-    """Manifest entries of one split (train / test), sorted by packet_id. Raises DatasetError if missing."""
+def load_split_packets(settings: Settings, split: str | None) -> list[EvalPacket]:
+    """Manifest entries of one split (train / test; None = every packet), sorted by packet_id.
+    Raises DatasetError if the manifest is missing."""
     packets = []
     for entry in load_manifest(settings):
-        if entry["split"] != split:
+        if split is not None and entry["split"] != split:
             continue
         docs = sorted(entry["docs"], key=lambda d: d["start_page"])
         packets.append(

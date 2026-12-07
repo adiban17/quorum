@@ -119,11 +119,13 @@ def test_train_and_eval_commands(sec_settings: Settings, run_cli) -> None:
     code, lines = run_cli(sec_settings, "train-splitter")
     assert code == cli.EXIT_OK
     assert "train-splitter features: 3/3 packets" in lines
-    assert any(line.startswith("train-splitter: threshold") for line in lines)
+    assert any(line.startswith("train-splitter: 3 company folds") for line in lines)
+    assert any("recommended split.method" in line for line in lines)
+    assert any("variant baseline: out-of-fold F1" in line for line in lines)
 
     code, lines = run_cli(sec_settings, "eval-split")
     assert code == cli.EXIT_OK
-    assert lines[-1].startswith("  worst pairwise:")
+    assert lines[-1].startswith("  worst hybrid:")
     assert any(line.strip().startswith("pairwise  all") for line in lines)
     assert (sec_settings.project_root / "reports" / "split_eval.json").is_file()
 

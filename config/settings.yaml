@@ -39,8 +39,8 @@ ingest:
   max_pdf_pages: 400               # longer PDFs become FAILED packets
 
 split:
-  method: pairwise                 # rules | pairwise | llm
-  validation_fraction: 0.2         # share of train companies held out to tune the threshold
+  method: pairwise                 # rules | pairwise | hybrid | llm
+  cv_folds: 5                      # train-splitter: company folds (sector-stratified) for validation
 
 sec:
   max_requests_per_second: 5      # SEC limit is 10; we stay well under

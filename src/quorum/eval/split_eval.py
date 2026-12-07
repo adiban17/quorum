@@ -19,8 +19,9 @@ from quorum.llm.provider import get_provider
 from quorum.pdfutils.pages import PageFeatures
 from quorum.simulator.packets import SPLIT_TEST
 from quorum.split.base import Splitter, starts_to_ranges
+from quorum.split.hybrid import HybridSplitter
 from quorum.split.llm import LlmSplitter
-from quorum.split.pairwise import PairwiseSplitter, SplitterModelError, model_path
+from quorum.split.pairwise import PairwiseSplitter, SplitterModelError, load_bundle, model_path
 from quorum.split.rules import RulesSplitter
 
 logger = logging.getLogger(__name__)
@@ -67,14 +68,16 @@ class SplitEvalResult:
 
 
 def available_splitters(settings: Settings) -> dict[str, Splitter]:
-    """rules always; pairwise if the model loads; llm if a provider is configured."""
+    """rules always; pairwise and hybrid if the model loads; llm if a provider is configured."""
     splitters: dict[str, Splitter] = {"rules": RulesSplitter()}
     try:
-        splitters["pairwise"] = PairwiseSplitter.load(model_path(settings))
+        bundle = load_bundle(model_path(settings))
+        splitters["pairwise"] = PairwiseSplitter.from_bundle(bundle)
+        splitters["hybrid"] = HybridSplitter.from_bundle(bundle)
     except FileNotFoundError:
-        logger.info("eval-split: no pairwise model at %s; skipping pairwise", model_path(settings))
+        logger.info("eval-split: no model at %s; skipping pairwise and hybrid", model_path(settings))
     except SplitterModelError as exc:
-        logger.warning("eval-split: skipping pairwise: %s", exc)
+        logger.warning("eval-split: skipping pairwise and hybrid: %s", exc)
     provider = get_provider(settings)
     if provider is not None:
         splitters["llm"] = LlmSplitter(settings, provider)

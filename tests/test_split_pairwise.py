@@ -1,23 +1,40 @@
-"""Tests for quorum.split.pairwise: pair features, the feature matrix and model loading."""
+"""Tests for quorum.split.pairwise and quorum.split.hybrid: features, variants, hybrid logic, bundles."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pytest
 from sklearn.feature_extraction.text import TfidfVectorizer
 
+from quorum.config import Settings, SplitSettings
 from quorum.pdfutils.pages import PageFeatures
+from quorum.split import get_splitter
+from quorum.split.hybrid import HybridSplitter, hybrid_starts
 from quorum.split.pairwise import (
-    FEATURE_NAMES,
+    ALL_FEATURES,
+    BASE_FEATURES,
+    BASELINE,
+    COMPANY_FEATURES,
+    STYLE_FEATURES,
     PairwiseSplitter,
     SplitterModelError,
+    Variant,
     adjacent_cosines,
+    load_bundle,
     make_bundle,
+    model_path,
     pair_features,
     pair_matrix,
+    pair_table,
+    rules_start_flags,
 )
+from quorum.split.rules import RulesSplitter
+
+FILLER = "Ordinary words, enough of them to not count as a blank page at all here."
 
 
 def page(index: int, *lines: str, footer: int | None = None, chars: int = 100) -> PageFeatures:
@@ -37,7 +54,7 @@ def test_pair_features_keys_and_values() -> None:
 
     features = pair_features(prev, cur, tfidf_cosine=0.25)
 
-    assert list(features) == list(FEATURE_NAMES)
+    assert list(features) == list(BASE_FEATURES)
     assert features["signal_exhibit_header"] == 1.0
     assert features["signal_cover_page"] == 0.0
     assert features["tfidf_cosine"] == 0.25
@@ -57,37 +74,165 @@ def test_first_line_change_ignores_digits_and_case() -> None:
     assert pair_features(page(0), page(1), 0.0)["first_line_changed"] == 0.0  # both blank
 
 
-def test_pair_matrix_and_cosines() -> None:
+def test_context_features_use_neighbouring_rules_starts() -> None:
+    pages = [
+        page(0, "Body", FILLER),
+        page(1, "EXHIBIT 21", FILLER),
+        page(2, "Body", FILLER),
+        page(3, "Body", FILLER),
+    ]
+    assert rules_start_flags(pages) == [True, True, False, False]
+
+    table = pair_table(pages)
+    prev_col, next_col = ALL_FEATURES.index("prev_rules_start"), ALL_FEATURES.index("next_rules_start")
+
+    assert table.shape == (3, len(ALL_FEATURES))
+    assert table[:, prev_col].tolist() == [1.0, 1.0, 0.0]  # pages 0, 1, 2 as the previous page
+    assert table[:, next_col].tolist() == [0.0, 0.0, 0.0]  # pages 2, 3, past the end
+    assert pair_table([page(0, "EXHIBIT 1", FILLER), pages[0], pages[1]])[0, next_col] == 1.0
+
+
+def test_variants() -> None:
+    assert BASELINE.feature_names == BASE_FEATURES and BASELINE.uses_tfidf
+    no_company = Variant("a", drop=COMPANY_FEATURES)
+    assert not no_company.uses_tfidf and "first_line_changed" not in no_company.feature_names
+    context = Variant("b", context=True)
+    assert context.feature_names[-2:] == ("prev_rules_start", "next_rules_start")
+
+    combined = context.combine(Variant("d", drop=STYLE_FEATURES)).combine(Variant("c", balanced=True))
+    assert combined.name == "b+d+c"
+    assert combined.context and combined.balanced and set(combined.drop) == set(STYLE_FEATURES)
+    assert BASELINE.combine(context) == context
+    assert Variant.from_dict(combined.to_dict()) == combined
+
+
+def test_pair_matrix_selects_columns_and_cosines() -> None:
     pages = [page(0, "alpha beta gamma"), page(1, "alpha beta gamma"), page(2, "delta epsilon"), page(3)]
     vectorizer = TfidfVectorizer().fit([p.text for p in pages])
 
-    cosines = adjacent_cosines(pages, vectorizer)
-    matrix = pair_matrix(pages, vectorizer)
+    assert adjacent_cosines(pages, vectorizer) == pytest.approx([1.0, 0.0, 0.0])
+    matrix = pair_matrix(pages, vectorizer, ("tfidf_cosine", "char_ratio"))
+    assert matrix.shape == (3, 2)
+    assert matrix[:, 0] == pytest.approx([1.0, 0.0, 0.0])
+    assert pair_matrix(pages, None, ("tfidf_cosine",))[:, 0].tolist() == [0.0, 0.0, 0.0]
+    assert pair_matrix(pages[:1], vectorizer, BASE_FEATURES).shape == (0, len(BASE_FEATURES))
 
-    assert cosines == pytest.approx([1.0, 0.0, 0.0])
-    assert matrix.shape == (3, len(FEATURE_NAMES))
-    assert pair_matrix(pages[:1], vectorizer).shape == (0, len(FEATURE_NAMES))
+
+# --------------------------------------------------------------------------- hybrid
 
 
-def test_load_errors(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("rules", "probs", "expected"),
+    [
+        ([0, 1, 2, 3], [0.5, 0.5, 0.5], [0, 1, 2, 3]),  # rules starts above the veto stay
+        ([0, 1, 2, 3], [0.1, 0.5, 0.05], [0, 2]),  # weak rules starts are vetoed
+        ([0], [0.1, 0.97, 0.5], [0, 2]),  # a confident model start is added without the rules
+        ([0, 2], [0.3, 0.2, 0.96], [0, 2, 3]),  # p exactly at veto (0.2) keeps; at strong (0.96) adds
+        ([0], [], [0]),  # one page
+    ],
+)
+def test_hybrid_starts(rules: list[int], probs: list[float], expected: list[int]) -> None:
+    assert hybrid_starts(rules, np.asarray(probs), veto=0.2, strong=0.96) == expected
+
+
+class FixedModel:
+    """predict_proba returns fixed probabilities for pages 1..n-1."""
+
+    def __init__(self, probs: list[float]) -> None:
+        self.probs = probs
+
+    def predict_proba(self, x: np.ndarray) -> np.ndarray:
+        p = np.asarray(self.probs[: len(x)])
+        return np.column_stack([1 - p, p])
+
+
+def test_hybrid_splitter_on_synthetic_probabilities() -> None:
+    pages = [
+        page(0, "Body", FILLER),
+        page(1, "EXHIBIT 21", FILLER),
+        page(2, "Body", FILLER),
+        page(3, "Body", FILLER),
+    ]
+    pairwise = PairwiseSplitter(None, FixedModel([0.4, 0.1, 0.97]), 0.5, ("char_ratio",))
+
+    assert RulesSplitter().predict_starts(pages) == [0, 1]
+    assert HybridSplitter(pairwise, 0.3, 0.95).predict_starts(pages) == [0, 1, 3]
+    assert HybridSplitter(pairwise, 0.5, 0.99).predict_starts(pages) == [0]  # rules start vetoed
+    assert pairwise.predict_starts(pages) == [0, 3]
+    assert HybridSplitter(pairwise, 0.3, 0.95).predict_starts(pages[:1]) == [0]
+
+
+# --------------------------------------------------------------------------- bundles
+
+
+def _bundle(**overrides: object) -> dict:
+    bundle = make_bundle(Variant("a", drop=COMPANY_FEATURES), None, FixedModel([0.9]), 0.5, 0.2, 0.9, {}, "t")
+    bundle.update(overrides)
+    return bundle
+
+
+def test_bundle_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "m.joblib"
+    joblib.dump(_bundle(), path)
+
+    splitter = PairwiseSplitter.load(path)
+    hybrid = HybridSplitter.load(path)
+
+    assert (
+        splitter.threshold == 0.5
+        and splitter.feature_names == Variant("a", drop=COMPANY_FEATURES).feature_names
+    )
+    assert (hybrid.veto_threshold, hybrid.strong_threshold) == (0.2, 0.9)
+    assert hybrid.pairwise.feature_names == splitter.feature_names
+
+
+def test_bundle_errors(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
-        PairwiseSplitter.load(tmp_path / "missing.joblib")
+        load_bundle(tmp_path / "missing.joblib")
 
     garbage = tmp_path / "garbage.joblib"
     garbage.write_bytes(b"not a joblib file")
     with pytest.raises(SplitterModelError, match="cannot read"):
-        PairwiseSplitter.load(garbage)
+        load_bundle(garbage)
 
-    bundle = make_bundle(object(), object(), 0.4, "2026-01-01T00:00:00+00:00")
-    old = tmp_path / "old.joblib"
-    joblib.dump({**bundle, "version": 0}, old)
-    with pytest.raises(SplitterModelError, match="version"):
-        PairwiseSplitter.load(old)
+    cases = {
+        "version 1": _bundle(version=1),  # the phase 4 format
+        "unknown": _bundle(feature_names=["x"]),
+        "no vectoriser": _bundle(feature_names=list(BASE_FEATURES)),
+    }
+    for message, bundle in cases.items():
+        path = tmp_path / f"{message}.joblib"
+        joblib.dump(bundle, path)
+        with pytest.raises(SplitterModelError, match=message):
+            PairwiseSplitter.load(path)
+        with pytest.raises(SplitterModelError, match=message):
+            HybridSplitter.load(path)
 
-    other = tmp_path / "other.joblib"
-    joblib.dump({**bundle, "feature_names": ["x"]}, other)
-    with pytest.raises(SplitterModelError, match="feature names"):
-        PairwiseSplitter.load(other)
+
+@pytest.mark.parametrize("method", ["pairwise", "hybrid"])
+def test_old_bundle_falls_back_to_rules(
+    sec_settings: Settings, caplog: pytest.LogCaptureFixture, method: str
+) -> None:
+    settings = sec_settings.model_copy(update={"split": SplitSettings(method=method)})
+    path = model_path(settings)
+    path.parent.mkdir(parents=True)
+    joblib.dump({"version": 1, "feature_names": list(BASE_FEATURES), "threshold": 0.5}, path)
+
+    with caplog.at_level(logging.WARNING):
+        splitter = get_splitter(settings)
+
+    assert isinstance(splitter, RulesSplitter)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and f"split method {method}" in warnings[0] and "version 1" in warnings[0]
+
+
+def test_get_splitter_loads_hybrid(sec_settings: Settings) -> None:
+    settings = sec_settings.model_copy(update={"split": SplitSettings(method="hybrid")})
+    path = model_path(settings)
+    path.parent.mkdir(parents=True)
+    joblib.dump(_bundle(), path)
+    splitter = get_splitter(settings)
+    assert isinstance(splitter, HybridSplitter) and splitter.method == "hybrid"
 
 
 def test_single_page_packet_is_one_document() -> None:

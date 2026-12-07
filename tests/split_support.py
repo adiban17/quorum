@@ -16,12 +16,13 @@ from quorum.db.session import get_session
 from quorum.db.status import EmailSource, PacketStatus
 from quorum.paths import to_data_rel
 from quorum.simulator.files import write_jsonl
-from quorum.simulator.packets import manifest_path
+from quorum.simulator.packets import manifest_path, splits_path
 
-Line = tuple[str, float]  # (text, font size)
+Line = tuple[str, float] | tuple[str, float, float]  # (text, font size[, baseline y])
 PageSpec = list[Line]
 
 BODY_SIZE = 9.0
+FOOTER_Y = 775.0  # baseline inside the bottom 10% of a 792pt page
 FILLER = (
     "Revenue increased compared with the prior year as a result of higher volumes and pricing.",
     "Operating expenses were managed carefully and margins improved across most segments.",
@@ -32,6 +33,11 @@ FILLER = (
 
 def _body(company: str, seed: int, lines: int = 6) -> list[Line]:
     return [(f"{FILLER[(seed + i) % len(FILLER)]} {company} {seed * 7 + i}", BODY_SIZE) for i in range(lines)]
+
+
+def footer(text: str | int) -> Line:
+    """A footer line printed at the bottom of the page."""
+    return (str(text), BODY_SIZE, FOOTER_Y)
 
 
 def cover(company: str, form: str = "10-K") -> PageSpec:
@@ -45,17 +51,17 @@ def cover(company: str, form: str = "10-K") -> PageSpec:
     ]
 
 
-def body(company: str, footer: int | None, seed: int = 0) -> PageSpec:
-    page = [(f"{company} Corporation annual report", BODY_SIZE), *_body(company, seed)]
-    if footer is not None:
-        page.append((str(footer), BODY_SIZE))
+def body(company: str, page_number: int | None, seed: int = 0) -> PageSpec:
+    page: PageSpec = [(f"{company} Corporation annual report", BODY_SIZE), *_body(company, seed)]
+    if page_number is not None:
+        page.append(footer(page_number))
     return page
 
 
-def exhibit(number: str, title: str, company: str, footer: int | None = 1) -> PageSpec:
-    page = [(f"EXHIBIT {number}", 14), (title.upper(), 12), *_body(company, 3)]
-    if footer is not None:
-        page.append((f"Page {footer}", BODY_SIZE))
+def exhibit(number: str, title: str, company: str, page_number: int | None = 1) -> PageSpec:
+    page: PageSpec = [(f"EXHIBIT {number}", 14), (title.upper(), 12), *_body(company, 3)]
+    if page_number is not None:
+        page.append(footer(f"Page {page_number}"))
     return page
 
 
@@ -85,8 +91,8 @@ def exhibit_index(company: str) -> PageSpec:
     ]
 
 
-def signature(company: str, footer: int | None = None) -> PageSpec:
-    page = [
+def signature(company: str, page_number: int | None = None) -> PageSpec:
+    page: PageSpec = [
         ("SIGNATURES", 12),
         (
             "Pursuant to the requirements of the Securities Exchange Act of 1934, the registrant has",
@@ -94,8 +100,8 @@ def signature(company: str, footer: int | None = None) -> PageSpec:
         ),
         (f"duly caused this report to be signed by {company} Corporation.", BODY_SIZE),
     ]
-    if footer is not None:
-        page.append((str(footer), BODY_SIZE))
+    if page_number is not None:
+        page.append(footer(page_number))
     return page
 
 
@@ -108,7 +114,11 @@ def write_pdf(path: Path, pages: Sequence[PageSpec]) -> Path:
     for spec in pages:
         page = doc.new_page(width=612, height=792)
         y = 50.0
-        for text, size in spec:
+        for line in spec:
+            text, size = line[0], line[1]
+            if len(line) == 3:
+                page.insert_text((50, line[2]), text, fontsize=size)
+                continue
             y += size + 6
             page.insert_text((50, y), text, fontsize=size)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -146,16 +156,20 @@ def packet_docs(docs: Sequence[Sequence[PageSpec]]) -> tuple[list[PageSpec], lis
 
 
 def write_manifest(
-    settings: Settings, packets: Sequence[tuple[str, str, str, list[tuple[str, list[PageSpec]]]]]
+    settings: Settings,
+    packets: Sequence[tuple[str, str, str, list[tuple[str, list[PageSpec]]]]],
+    sectors: dict[str, str] | None = None,
 ) -> list[dict]:
     """packets = (packet_id, kind, split, [(ticker, pages of one doc), ...]).
 
-    Writes the packet PDFs and manifest.jsonl."""
+    Writes the packet PDFs, manifest.jsonl and splits.jsonl (sector from sectors, default "Tech")."""
     entries = []
+    company_split: dict[str, str] = {}
     for packet_id, kind, split, docs in packets:
         pages, ranges = packet_docs([doc for _ticker, doc in docs])
         relative = f"pdf/{packet_id}.pdf"
         path = write_pdf(settings.paths.packets_dir / relative, pages)
+        company_split.update({ticker: split for ticker, _doc in docs})
         data = path.read_bytes()
         entries.append(
             {
@@ -184,6 +198,13 @@ def write_manifest(
             }
         )
     write_jsonl(manifest_path(settings), entries)
+    write_jsonl(
+        splits_path(settings),
+        (
+            {"cik": "0000000001", "ticker": t, "sector": (sectors or {}).get(t, "Tech"), "split": split}
+            for t, split in sorted(company_split.items())
+        ),
+    )
     return entries
 
 

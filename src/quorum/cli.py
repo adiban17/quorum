@@ -17,6 +17,8 @@ from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
 from quorum.db.status import EmailSource, PacketStatus
 from quorum.eval.dataset_stats import compute_stats, format_stats
+from quorum.eval.split_diagnose import METHODS as DIAGNOSE_METHODS
+from quorum.eval.split_diagnose import diagnose
 from quorum.eval.split_eval import evaluate_split, format_split_eval
 from quorum.eval.train_splitter import format_train_result, train_splitter
 from quorum.ingest.run import IngestSummary, run_ingest
@@ -351,8 +353,21 @@ def _packet_progress(verb: str) -> Callable[[int, int], None]:
 
 
 def _cmd_train_splitter(args: argparse.Namespace, settings: Settings) -> int:
-    result = train_splitter(settings, progress=_packet_progress("train-splitter features"))
+    result = train_splitter(settings, progress=_packet_progress("train-splitter features"), log=logger.info)
     _log_lines(format_train_result(result))
+    return EXIT_OK
+
+
+def _cmd_diagnose_split(args: argparse.Namespace, settings: Settings) -> int:
+    def scan_progress(done: int, total: int) -> None:
+        logger.info("diagnose-split EDGAR scan: %d/%d rendered documents", done, total)
+
+    result = diagnose(settings, args.packet, args.method, args.edgar_scan, progress=scan_progress)
+    _log_lines(result.lines)
+    logger.info("diagnose-split: report %s", result.report_path)
+    if result.unknown:
+        logger.error("diagnose-split: unknown packet ids: %s", ", ".join(result.unknown))
+        return EXIT_FAILURES
     return EXIT_OK
 
 
@@ -496,6 +511,21 @@ def build_parser() -> argparse.ArgumentParser:
         "eval-split", help="Evaluate every available splitter on the test packets."
     )
     evaluate.set_defaults(handler=_cmd_eval_split)
+
+    diagnose_cmd = commands.add_parser(
+        "diagnose-split",
+        help="Explain split errors on manifest packets; write reports/split_error_analysis.md.",
+    )
+    diagnose_cmd.add_argument("--packet", nargs="+", required=True, metavar="ID", help="e.g. pkt_0112")
+    diagnose_cmd.add_argument(
+        "--method", choices=DIAGNOSE_METHODS, help="One method (default: every available)."
+    )
+    diagnose_cmd.add_argument(
+        "--edgar-scan",
+        action="store_true",
+        help="Also count EDGAR wrapper lines in all rendered documents (reports/edgar_header_artifact.json).",
+    )
+    diagnose_cmd.set_defaults(handler=_cmd_diagnose_split)
 
     split = commands.add_parser("split", help="Split packets into documents.")
     which = split.add_mutually_exclusive_group(required=True)

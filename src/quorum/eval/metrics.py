@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from quorum.split.base import starts_to_ranges
 
 
 @dataclass
@@ -44,3 +46,45 @@ def exact_matches(true_ranges: Sequence[tuple[int, int]], pred_ranges: Sequence[
     """How many true documents were predicted with both the same start and the same end."""
     predicted = set(pred_ranges)
     return sum(1 for r in true_ranges if r in predicted)
+
+
+@dataclass
+class SplitTally:
+    """Running split metrics over packets: micro boundary counts and exact document matches."""
+
+    packets: int = 0
+    counts: BoundaryCounts = field(default_factory=BoundaryCounts)
+    true_docs: int = 0
+    exact: int = 0
+
+    def add(
+        self, true_ranges: Sequence[tuple[int, int]], pred_starts: Sequence[int], page_count: int
+    ) -> BoundaryCounts:
+        counts = boundary_counts([start for start, _end in true_ranges], pred_starts)
+        self.packets += 1
+        self.counts.add(counts)
+        self.true_docs += len(true_ranges)
+        self.exact += exact_matches(true_ranges, starts_to_ranges(pred_starts, page_count))
+        return counts
+
+    def summary(self) -> dict[str, float]:
+        precision, recall, f1 = prf(self.counts)
+        return {
+            "packets": self.packets,
+            "precision": round(precision, 4),
+            "recall": round(recall, 4),
+            "f1": round(f1, 4),
+            "exact_match": round(self.exact / self.true_docs, 4) if self.true_docs else 0.0,
+        }
+
+
+def split_summary(
+    items: Iterable[tuple[str, Sequence[tuple[int, int]], Sequence[int], int]],
+) -> dict[str, dict]:
+    """{"overall": ..., "by_kind": {kind: ...}} from (kind, true ranges, predicted starts, page count)."""
+    overall = SplitTally()
+    by_kind: dict[str, SplitTally] = {}
+    for kind, true_ranges, pred_starts, page_count in items:
+        overall.add(true_ranges, pred_starts, page_count)
+        by_kind.setdefault(kind, SplitTally()).add(true_ranges, pred_starts, page_count)
+    return {"overall": overall.summary(), "by_kind": {k: by_kind[k].summary() for k in sorted(by_kind)}}

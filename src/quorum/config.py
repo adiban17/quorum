@@ -106,12 +106,12 @@ class IngestSettings(BaseModel):
     max_pdf_pages: int = Field(400, ge=1)
 
 
-SplitMethod = Literal["rules", "pairwise", "llm"]
+SplitMethod = Literal["rules", "pairwise", "hybrid", "llm"]
 
 
 class SplitSettings(BaseModel):
     method: SplitMethod = "pairwise"
-    validation_fraction: float = Field(0.2, gt=0, lt=1)  # share of train companies held out for tuning
+    cv_folds: int = Field(5, ge=2)  # grouped (company) folds for out-of-fold validation in train-splitter
 
 
 class Settings(BaseSettings):
