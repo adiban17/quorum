@@ -36,6 +36,8 @@ class PathsSettings(BaseModel):
     packets_dir: Path = Path("data/packets")
     eml_outbox_dir: Path = Path("data/eml_outbox")
     inbox_dir: Path = Path("data/inbox")
+    sector_map: Path = Path("config/sector_map.csv")
+    analysts_csv: Path = Path("config/analysts.csv")
 
     def resolved_against(self, root: Path) -> PathsSettings:
         """Return a copy with every relative path made absolute under root."""
@@ -103,6 +105,26 @@ class IngestSettings(BaseModel):
     max_pdf_pages: int = Field(400, ge=1)
 
 
+class ReconcileSettings(BaseModel):
+    match_threshold: float = Field(92, ge=0, le=100)  # rapidfuzz token_sort_ratio, 0-100
+    review_threshold: float = Field(80, ge=0, le=100)
+    report_date_tolerance_days: int = Field(3, ge=0)
+    money_rel_tol: float = Field(0.005, ge=0)
+    eps_abs_tol: float = Field(0.01, ge=0)
+    verified_min_matches: int = Field(5, ge=1)
+    doc_conf_review: float = Field(0.6, ge=0, le=1)
+    annual_min_days: int = Field(330, ge=1)
+    annual_max_days: int = Field(380, ge=1)
+
+    @model_validator(mode="after")
+    def _check_ranges(self) -> ReconcileSettings:
+        if self.review_threshold > self.match_threshold:
+            raise ValueError("reconcile.review_threshold must not exceed match_threshold")
+        if self.annual_min_days > self.annual_max_days:
+            raise ValueError("reconcile.annual_min_days must not exceed annual_max_days")
+        return self
+
+
 class Settings(BaseSettings):
     """Secrets come from .env (or the environment); structure comes from settings.yaml."""
 
@@ -127,6 +149,7 @@ class Settings(BaseSettings):
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)
     mail: MailSettings = Field(default_factory=MailSettings)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
+    reconcile: ReconcileSettings = Field(default_factory=ReconcileSettings)
 
     @field_validator("sec_user_agent")
     @classmethod
