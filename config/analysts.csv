@@ -1,1 +1,14 @@
 id,name,sector,role,capacity
+an01,Maya Okafor,Technology,analyst,20
+an02,Lucas Brennan,Technology,analyst,20
+an03,Hana Sato,Healthcare,analyst,20
+an04,Tomas Lindqvist,Healthcare,analyst,20
+an05,Amara Nwosu,Financials,analyst,20
+an06,Daniel Reyes,Financials,analyst,20
+an07,Grace Whitfield,Energy,analyst,20
+an08,Omar Haddad,Energy,analyst,20
+an09,Elena Varga,Consumer,analyst,20
+an10,Marcus Bellamy,Consumer,analyst,20
+an11,Sofia Marin,General,analyst,20
+rv01,Ravi Kulandai,All,reviewer,20
+rv02,Claire Duvalier,All,reviewer,20
