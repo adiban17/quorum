@@ -125,6 +125,44 @@
 - build-dataset --only applies to download and render; the packets step always rebuilds from everything.
   Exit codes: 2 for ConfigError / UniverseError / DatasetError (an earlier step's output is missing),
   1 for download failures, failed renders, manifest problems or an SMTP error, otherwise 0.
+- Datetimes are stored as UTC: SQLite's DateTime keeps the wall time and drops the offset, so writers pass
+  UTC-aware values and readers treat naive values as UTC.
+- UI queries (quorum.db.queries): read-only functions take a Session and return plain dicts or DataFrames, never
+  ORM objects; enum columns come back as their values, datetimes as UTC-aware. The two Work Queue writers
+  (record_decision, correct_value) flush and never commit. kpis().emails_today counts the system-local calendar
+  day (not the UTC day); pct_verified = VERIFIED / reconciliations that are not NOT_APPLICABLE; needs_review =
+  undecided REVIEW assignments. assignments(decision="none") selects undecided rows.
+- correct_value inserts an ExtractionMethod.HUMAN extraction (note in raw_text, page_no/bbox copied from the
+  field's newest extraction, confidence 1.0) and never rewrites field_checks; a field's status changes only when
+  the document is reconciled again. verification_detail shows the newest extraction's value next to the field
+  check's status.
+- Page numbers: documents.start_page/end_page are 1-based in the packet; statement_pages.page_no and
+  extractions.page_no are 1-based within documents.path; extractions.bbox is [x0, y0, x1, y1] in PDF points.
+- Demo seed (python -m quorum.demo.seed --db PATH [--reset] [--packets 25] [--source-db PATH]): demo seed builds
+  its own packets in data/demo/; it never reuses evaluation packets or their ground truth. It reads only
+  rendered.jsonl (status ok), never manifest.jsonl, packets.jsonl or data/packets/*. It copies universe
+  companies, sec_filings and xbrl_facts from the real DB opened read-only (mode=ro). Packets go to
+  data/demo/packets/demo_NNNN.pdf, headers-only emails to data/demo/eml/; documents.path is the rendered doc PDF.
+  Every email subject starts with "[DEMO]". Default 25 packets: 14 FULL 10-K (round-robin over sectors), 3 FULL
+  10-Q, 5 bundles, 3 singles; 20 ROUTED, 3 FAILED, 1 EXTRACTED, 1 CLASSIFIED. Field checks use the real XBRL
+  values (3 MISMATCH at x1.037, 2 NOT_EXTRACTED); bboxes come from searching the real page text. Every seeded
+  extraction is RULES (LLM_PROVIDER=none in the real pipeline, so no LLM rows); HUMAN rows come only from the
+  seeded CORRECTED decision and from corrections. Assignments go to config/analysts.csv (project_root) by
+  company sector, least loaded first, unmatched to General. An existing DB needs --reset; --reset refuses the
+  source DB and any DB holding a non-[DEMO] email. Exit codes: 0 ok, 2 DemoSeedError/ConfigError/DatasetError.
+- UI database: QUORUM_UI_DB if set, else settings.paths.db_path; one engine per path in st.cache_resource; a
+  missing file stops the page (never creates an empty DB). A demo DB is one whose emails all start with
+  "[DEMO]"; the sidebar shows "Demo data" if any do, and Control offers a reset only when QUORUM_UI_DB is set
+  and points at a demo DB.
+- UI imports: streamlit_app.py and app/components always put this checkout's src/ at sys.path[0] (the venv has
+  another worktree installed in editable mode); tests import app modules through tests/demo_support.app_import.
+- Status colours (app/components/status_chips.COLOURS, keyed by value): green VERIFIED/MATCH/MATCHED/ROUTED/ok/
+  approved/auto_cleared, amber PARTIAL/NOT_EXTRACTED/corrected/human, red MISMATCH/rejected, blue NEEDS_REVIEW/
+  review/started/heartbeat, grey UNMATCHED_ENTITY/UNMATCHED/NOT_APPLICABLE/NOT_IN_SEC/FAILED/failed, purple
+  in-progress packet statuses, neutral for statements, extraction methods and email sources.
+- Metrics page reads settings.project_root/reports/{split_eval,classify_eval,extract_eval,metrics}.json; a missing
+  file shows "Not generated yet.", a malformed one a warning. Control's "Process now" calls
+  quorum.pipeline.orchestrator.run_once() with no arguments when it exists, else shows "Pipeline not built yet."
 - Stored file paths: every path written to the database is a POSIX string relative to settings.paths.data_dir
   (e.g. inbox/12/1_scan0001.pdf). quorum.paths.to_data_rel writes them and resolve_data_path opens them; it
   raises DataPathError for an absolute value or one that resolves outside data_dir. Every phase (ingest now,
