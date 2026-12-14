@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from sqlalchemy import Engine, distinct, func, select
 from sqlalchemy.orm import Session
 
+from quorum.cli_extract import add_extraction_commands
 from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
@@ -578,6 +579,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     which.add_argument("--all", action="store_true", help="Every RECEIVED packet in the database.")
     split.set_defaults(handler=_cmd_split)
+
+    add_extraction_commands(commands)
     return parser
 
 
