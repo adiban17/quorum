@@ -116,6 +116,11 @@ class SplitSettings(BaseModel):
     cv_folds: int = Field(5, ge=2)  # grouped (company) folds for out-of-fold validation in train-splitter
 
 
+class ClassifySettings(BaseModel):
+    review_confidence: float = Field(0.6, ge=0, le=1)  # top class probability below this: needs_review
+    cv_folds: int = Field(5, ge=2)  # company folds for train-classifier's C selection
+
+
 class ReconcileSettings(BaseModel):
     match_threshold: float = Field(92, ge=0, le=100)  # rapidfuzz token_sort_ratio, 0-100
     review_threshold: float = Field(80, ge=0, le=100)
@@ -161,6 +166,7 @@ class Settings(BaseSettings):
     mail: MailSettings = Field(default_factory=MailSettings)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
     split: SplitSettings = Field(default_factory=SplitSettings)
+    classify: ClassifySettings = Field(default_factory=ClassifySettings)
     reconcile: ReconcileSettings = Field(default_factory=ReconcileSettings)
 
     @field_validator("sec_user_agent")

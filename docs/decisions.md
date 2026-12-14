@@ -466,3 +466,47 @@
   AUTO_CLEARED with no reviewer. analysts.csv capacity is read but not enforced.
 - Re-routing deletes the document's undecided assignments before counting load, then adds a new one even when
   a decided assignment exists; decided assignments are never touched. Flush only.
+- Document classes (quorum.classify.doc_classifier, Phase 5A): 10-K, 10-Q, 8-K, EX-10, EX-21, EX-23, EX-31, EX-32,
+  EX-99, OTHER. normalise_type strips and upper-cases the SEC TYPE; 10-K / 10-Q / 8-K exactly; EX-<n> with any
+  suffix (EX-31.1, EX-10.14.6, EX-99.1A) -> EX-<n> when that is a class; everything else (10-K/A, 10-Q/A, EX-4,
+  EX-19, EX-97, EX-101.INS, empty) -> OTHER.
+- Classifier input: the page text of the document's first 2 pages and its last page (classifier_pages,
+  document_text, joined by a blank line), page text built by pdfutils.pages.page_features_from_dict, never a
+  filename or manifest field. Training slices the cached packet page text by true range; inference
+  (read_document_text) opens the document PDF and reads only those pages; both go through document_text.
+- Classifier model: FeatureUnion(word TF-IDF 1-2 grams, max_features 20,000; char_wb TF-IDF 3-5 grams,
+  max_features 50,000 (the cap keeps CV fast and the model file small); both sublinear_tf) ->
+  LogisticRegression(class_weight="balanced", max_iter 2000). Confidence = top class probability.
+  documents.needs_review = confidence < classify.review_confidence (0.6; exactly 0.6 is not reviewed).
+  classify.cv_folds 5. reconcile.doc_conf_review is a separate knob, also 0.6.
+- Classifier bundle: models_dir/doc_classifier.joblib {version 1, classes, c, pipeline, trained_at, validation},
+  written atomically. load_bundle raises FileNotFoundError, or ClassifierModelError for an unreadable file,
+  another version or other classes.
+- train-classifier (quorum.eval.train_classifier): true documents of TRAIN packets (EvalPacket.docs carries
+  ticker, raw_type, accession per true range), page text from split_data.cached_features (keyed by the packet
+  PDF's sha256), deduplicated by (accession, raw_type), first packet_id wins (a 10-Q main or EX-99.1 can be in a
+  FULL and a BUNDLE packet). C from (0.1, 0.3, 1, 3, 10, 30) by best OOF macro-F1 (ties: smaller C) over the
+  splitter's company folds (train_splitter.company_folds, sector-stratified, k = min(cv_folds, companies)); in
+  each fold the vectorisers are fitted on that fold's training documents only. Every document has one company,
+  so every document is scored out of fold. The chosen C is refit on all train documents. Writes
+  project_root/reports/classify_cv.json: per-C accuracy / macro-F1, chosen C, class counts, and OOF accuracy,
+  macro-F1 (over classes present in truth or prediction), per-class P/R/F1/support, the 10x10 confusion matrix
+  (rows true, columns predicted), the top 5 confusions and the share below 0.6 with accuracy on each side.
+- eval-classify (quorum.eval.classify_eval): test-split true documents (same dedupe), true boundaries, so it
+  measures the classifier alone; same metrics plus the model's trained_at and C in
+  project_root/reports/classify_eval.json. An unreadable test packet is listed in errors and skipped. Reporting
+  only: run once, by hand, after training; nothing is tuned from it.
+- classify_document(session, document_id, settings, classifier=None) (quorum.classify.stage): ok writes doc_type,
+  doc_type_conf (3 decimals) and needs_review (overwritten, so a re-run can clear it); an unreadable PDF (failed)
+  sets doc_type and doc_type_conf NULL and needs_review; no text on the chosen pages (no_text) sets doc_type
+  NULL, doc_type_conf 0.0 and needs_review; an unknown id (missing) writes nothing. A missing or unusable model
+  raises. Flush only; no packet status or pipeline_events (the packet-level classify step belongs to the
+  orchestrator). quorum.classify never reads the manifest or imports quorum.eval (test_manifest_isolation).
+- Classifier exit codes: train-classifier 0, or 2 for DatasetError (no manifest or splits.jsonl, no train
+  documents, fewer than 2 classes or companies, a fold whose training documents have one class). eval-classify
+  0, 1 if a test packet could not be read, 2 for a missing manifest or a missing / unusable model.
+- Classifier results (train-classifier, OOF over 5 company folds, 990 train documents, 60 duplicates dropped):
+  C=1 chosen (C 1-30 tie at macro-F1 0.981, smaller wins; C 0.1 0.980, 0.3 0.974). OOF accuracy 0.992, macro-F1
+  0.981; weakest class EX-99 (recall 0.808, F1 0.894). Top confusions: EX-99 -> EX-21 (3), 10-K -> 10-Q (2),
+  EX-99 -> OTHER (2), OTHER -> EX-10 (1). 82 documents (8.3%) fall below 0.6 (accuracy 0.915 there vs 0.999
+  above). Test (eval-classify) not run yet.

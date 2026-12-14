@@ -31,6 +31,15 @@ ProgressFn = Callable[[int, int], None]  # (packets done, total)
 
 
 @dataclass(frozen=True)
+class DocMeta:
+    """Ground truth of one true document, in the order of true_ranges."""
+
+    ticker: str
+    raw_type: str  # SEC TYPE, e.g. EX-31.1
+    accession: str
+
+
+@dataclass(frozen=True)
 class EvalPacket:
     packet_id: str
     kind: str
@@ -40,6 +49,7 @@ class EvalPacket:
     page_count: int
     companies: tuple[str, ...]  # tickers, sorted
     true_ranges: tuple[Range, ...]  # 0-based inclusive, in page order
+    docs: tuple[DocMeta, ...] = ()  # one per true range
 
     @property
     def true_starts(self) -> list[int]:
@@ -71,6 +81,7 @@ def load_split_packets(settings: Settings, split: str | None) -> list[EvalPacket
                 page_count=entry["page_count"],
                 companies=tuple(sorted({d["ticker"] for d in docs})),
                 true_ranges=tuple((d["start_page"] - 1, d["end_page"] - 1) for d in docs),
+                docs=tuple(DocMeta(d["ticker"], d["raw_type"], d["accession"]) for d in docs),
             )
         )
     return sorted(packets, key=lambda p: p.packet_id)

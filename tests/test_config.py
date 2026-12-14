@@ -282,3 +282,20 @@ def test_repository_settings_yaml_has_reconcile_section(tmp_path: Path) -> None:
     assert s.reconcile.match_threshold == 92
     assert s.reconcile.annual_max_days == 380
     assert s.paths.sector_map.name == "sector_map.csv"
+
+
+def test_classify_settings_defaults_and_repository_yaml(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path)
+    s = load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
+    assert (s.classify.review_confidence, s.classify.cv_folds) == (0.6, 5)
+
+    repo = load_settings(
+        env_file=env_file, yaml_file=PROJECT_ROOT / "config" / "settings.yaml", project_root=tmp_path
+    )
+    assert (repo.classify.review_confidence, repo.classify.cv_folds) == (0.6, 5)
+
+
+def test_classify_review_confidence_above_one_is_rejected(tmp_path: Path) -> None:
+    env_file, yaml_file = _write(tmp_path, yaml_text=YAML_TEXT + "classify:\n  review_confidence: 1.5\n")
+    with pytest.raises(ConfigError):
+        load_settings(env_file=env_file, yaml_file=yaml_file, project_root=tmp_path)
