@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 import streamlit as st
-from components.db import UI_DB_ENV, dispose_engine, session, settings_or_stop, ui_db_path
+from components.db import UI_DB_ENV, dispose_engine, get_engine, session, settings_or_stop, ui_db_path
 from components.fmt import age
 from components.pipeline import find_run_once
 from components.status_chips import badge_html
@@ -49,7 +49,7 @@ if st.button("Process now", icon=":material/play_arrow:"):
     else:
         try:
             with st.spinner("Processing..."):
-                outcome = run_once()
+                outcome = run_once(engine=get_engine())  # the database this page shows
         except Exception as exc:  # noqa: BLE001 - any pipeline failure is shown, not raised
             st.error(f"{type(exc).__name__}: {exc}")
         else:

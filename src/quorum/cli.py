@@ -1,4 +1,5 @@
-"""Command-line entry point: sec-sync, build-dataset, send-emails, ingest, split, train and eval-split."""
+"""Command-line entry point: sec-sync, build-dataset, send-emails, ingest, split, train, eval and the pipeline
+(worker, run-once, reprocess, reset-demo in cli_pipeline)."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from sqlalchemy import Engine, distinct, func, select
 from sqlalchemy.orm import Session
 
 from quorum.cli_extract import add_extraction_commands
+from quorum.cli_pipeline import add_pipeline_commands
 from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
@@ -581,6 +583,7 @@ def build_parser() -> argparse.ArgumentParser:
     split.set_defaults(handler=_cmd_split)
 
     add_extraction_commands(commands)
+    add_pipeline_commands(commands)
     return parser
 
 

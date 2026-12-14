@@ -9,7 +9,7 @@ from typing import Any
 ORCHESTRATOR = "quorum.pipeline.orchestrator"
 
 
-def find_run_once(module_name: str = ORCHESTRATOR) -> Callable[[], Any] | None:
+def find_run_once(module_name: str = ORCHESTRATOR) -> Callable[..., Any] | None:
     """quorum.pipeline.orchestrator.run_once if that module exists and defines it, else None."""
     try:
         module = importlib.import_module(module_name)

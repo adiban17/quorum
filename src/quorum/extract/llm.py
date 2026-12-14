@@ -1,8 +1,7 @@
 """LLM-assisted extraction for numeric fields the rules missed, kept only when its quotes are verbatim.
 
-Only used when LLM_PROVIDER is not none. The provider protocol mirrors quorum.llm.provider.LlmProvider from
-Phase 4 (complete_json(system, prompt) -> dict); provider_for is replaced by that module's get_provider in
-Phase 8, after the branches merge.
+Only used when LLM_PROVIDER is not none. The provider comes from quorum.llm.provider.get_provider; JsonLlm is the
+structural protocol extraction needs (complete_json(system, prompt) -> dict), which LlmProvider satisfies.
 """
 
 from __future__ import annotations
@@ -13,7 +12,6 @@ from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any, Protocol
 
-from quorum.config import Settings
 from quorum.db.status import ExtractionMethod, Statement
 from quorum.extract.normalize import page_multiplier, parse_number, scale
 from quorum.extract.rules import PageContext
@@ -21,7 +19,6 @@ from quorum.extract.schema import CONF_LLM, FIELD_STATEMENT, PER_SHARE_FIELDS, E
 
 logger = logging.getLogger(__name__)
 
-NO_PROVIDER = "none"
 MAX_PAGE_CHARS = 12_000
 
 FIELD_DESCRIPTIONS: dict[str, str] = {
@@ -47,15 +44,6 @@ class JsonLlm(Protocol):
     def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
         """Send one prompt and return the reply parsed as a JSON object. May raise."""
         ...
-
-
-def provider_for(settings: Settings) -> JsonLlm | None:
-    """None for LLM_PROVIDER=none. No client exists on this branch yet, so any other value logs and gives None."""
-    name = (settings.llm_provider or NO_PROVIDER).strip().lower()
-    if name == NO_PROVIDER:
-        return None
-    logger.warning("LLM_PROVIDER=%s has no client yet; extraction runs rules only", name)
-    return None
 
 
 def _collapse(text: str) -> str:

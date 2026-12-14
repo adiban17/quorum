@@ -147,12 +147,38 @@ def test_metrics_with_and_without_reports(ui_db: Path, project: DemoProject) -> 
             (reports / name).unlink()
 
 
-def test_control_process_now_without_pipeline(ui_db: Path) -> None:
+def test_control_process_now_calls_run_once(ui_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from quorum.pipeline import orchestrator
+
+    calls: list[tuple] = []
+
+    def fake_run_once(*args: object, **kwargs: object) -> str:
+        calls.append((args, kwargs))
+        return "eml: 0 new emails (0 packets); 0 packets processed, 0 ok, 0 failed"
+
+    monkeypatch.setattr(orchestrator, "run_once", fake_run_once)
     app = _run("pages/control.py")
     next(b for b in app.button if b.label == "Process now").click().run()
     assert not app.exception
-    assert "Pipeline not built yet." in _texts(app.info)
+    [(args, kwargs)] = calls
+    assert args == () and set(kwargs) == {"engine"}
+    assert Path(kwargs["engine"].url.database) == ui_db  # the database the page shows, not settings' db_path
+    assert "Done: eml: 0 new emails" in _texts(app.success)
     assert app.checkbox  # demo DB: the reset confirmation is offered
+
+
+def test_control_process_now_shows_pipeline_errors(ui_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from quorum.config import ConfigError
+    from quorum.pipeline import orchestrator
+
+    def broken(**kwargs: object) -> None:
+        raise ConfigError("document classifier unusable")
+
+    monkeypatch.setattr(orchestrator, "run_once", broken)
+    app = _run("pages/control.py")
+    next(b for b in app.button if b.label == "Process now").click().run()
+    assert not app.exception
+    assert "ConfigError: document classifier unusable" in _texts(app.error)
 
 
 def test_missing_database_stops_cleanly(ui_db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -166,7 +192,9 @@ def test_missing_database_stops_cleanly(ui_db: Path, monkeypatch: pytest.MonkeyP
 
 
 def test_find_run_once() -> None:
-    assert pipeline_component.find_run_once() is None  # orchestrator exists but defines no run_once yet
+    from quorum.pipeline import orchestrator
+
+    assert pipeline_component.find_run_once() is orchestrator.run_once
     assert pipeline_component.find_run_once("quorum.no_such_module") is None
     assert pipeline_component.find_run_once("quorum.demo.seed") is None
     assert callable(pipeline_component.find_run_once.__call__)

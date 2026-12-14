@@ -11,8 +11,9 @@ import pytest
 from extract_support import build_pdf, cover_page, income_page
 from quorum.config import Settings
 from quorum.db.status import ExtractionMethod
-from quorum.extract.llm import provider_for, verified_answer
+from quorum.extract.llm import verified_answer
 from quorum.extract.stage import extract_pages
+from quorum.llm.provider import get_provider
 
 
 class FakeProvider:
@@ -106,9 +107,11 @@ def test_verified_answer_collapses_whitespace() -> None:
     assert verified_answer(reply, "Net cash from operations\n 1,234") == ("Net cash from operations", "1,234")
 
 
-def test_provider_for(sec_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
-    assert provider_for(sec_settings) is None
+def test_extraction_provider_is_get_provider(sec_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
+    """LLM_PROVIDER none (the default) means no LLM calls; an unimplemented name warns and is treated as none."""
+    assert sec_settings.llm_provider == "none"
+    assert get_provider(sec_settings) is None
     other = sec_settings.model_copy(update={"llm_provider": "anthropic"})
-    with caplog.at_level(logging.WARNING, logger="quorum.extract.llm"):
-        assert provider_for(other) is None
-    assert "no client" in caplog.text
+    with caplog.at_level(logging.WARNING, logger="quorum.llm.provider"):
+        assert get_provider(other) is None
+    assert "not implemented" in caplog.text
