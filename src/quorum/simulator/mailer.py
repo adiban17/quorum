@@ -26,7 +26,8 @@ import pymupdf
 from quorum.config import ConfigError, Settings
 from quorum.fileio import write_atomic
 from quorum.simulator.files import DatasetError, Row, append_jsonl, read_jsonl, require_jsonl
-from quorum.simulator.packets import PACKET_FIELDS, packets_index_path
+from quorum.simulator.packets import PACKET_FIELDS, PACKET_OPTIONAL, packets_index_path
+from quorum.simulator.render import RENDER_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -241,7 +242,13 @@ def send_emails(
         raise ValueError(f"n must be at least 1, got {n}")
     _require(settings, mode)
 
-    packets = require_jsonl(packets_index_path(settings), PACKET_FIELDS, "packets")
+    packets = require_jsonl(packets_index_path(settings), PACKET_FIELDS, "packets", PACKET_OPTIONAL)
+    stale = [p["packet_id"] for p in packets if p["render_version"] != RENDER_VERSION]
+    if stale:
+        raise DatasetError(
+            f"{len(stale)} packets were built from renders older than version {RENDER_VERSION} "
+            "(EDGAR wrapper line, a label leak); rebuild with: python -m quorum.cli build-dataset"
+        )
     sent = {
         (row["packet_id"], row["sha256"])
         for row in read_jsonl(sent_log_path(settings), SENT_FIELDS)

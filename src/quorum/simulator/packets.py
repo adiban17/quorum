@@ -17,13 +17,14 @@ from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 
 from quorum.config import Settings
 from quorum.fileio import write_atomic
-from quorum.simulator.files import Row, doc_sort_key, require_jsonl, write_jsonl
-from quorum.simulator.render import RENDER_FIELDS, STATUS_OK, rendered_path
+from quorum.simulator.files import DatasetError, Row, doc_sort_key, require_jsonl, write_jsonl
+from quorum.simulator.render import RENDER_FIELDS, RENDER_OPTIONAL, RENDER_VERSION, STATUS_OK, rendered_path
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,9 @@ PACKET_FIELDS: tuple[str, ...] = (
     "split",
     "page_count",
     "size_mb",
+    "render_version",  # RENDER_VERSION of every document in the packet
 )
+PACKET_OPTIONAL: dict[str, Any] = {"render_version": None}  # packets built before render version 2 lack it
 MANIFEST_FIELDS: tuple[str, ...] = (*PACKET_FIELDS, "docs")
 DOC_FIELDS: tuple[str, ...] = (
     "start_page",
@@ -303,6 +306,11 @@ def validate_manifest(entries: Iterable[Row], packets_dir: Path) -> list[str]:
                 errors.append(f"{pid}: {label} ends (page {end}) before it starts (page {start})")
             expected = max(expected, end + 1)
             company_splits[doc["ticker"]].add(entry["split"])
+        if entry.get("render_version") != RENDER_VERSION:
+            errors.append(
+                f"{pid}: built from render version {entry.get('render_version')}, not {RENDER_VERSION}; "
+                "rebuild with: python -m quorum.cli build-dataset"
+            )
         if docs and expected - 1 != entry["page_count"]:
             errors.append(
                 f"{pid}: documents end at page {expected - 1} but page_count is {entry['page_count']}"
@@ -334,10 +342,20 @@ def validate_manifest(entries: Iterable[Row], packets_dir: Path) -> list[str]:
 
 
 def build_packets(settings: Settings) -> PacketsResult:
-    """Rebuild every packet, the manifests and the split from rendered.jsonl. Deterministic for a seed."""
-    rows = require_jsonl(rendered_path(settings), RENDER_FIELDS, "render")
+    """Rebuild every packet, the manifests and the split from rendered.jsonl. Deterministic for a seed.
+
+    Every packet PDF is regenerated (old ones are deleted first); nothing from an earlier build is kept.
+    Raises DatasetError if any usable rendered row predates RENDER_VERSION (its PDF may carry the EDGAR
+    wrapper line, a label leak)."""
+    rows = require_jsonl(rendered_path(settings), RENDER_FIELDS, "render", RENDER_OPTIONAL)
     splits = split_companies(rows, settings)
     ok_rows = [r for r in rows if r["status"] == STATUS_OK]
+    stale = [r for r in ok_rows if r["render_version"] != RENDER_VERSION]
+    if stale:
+        raise DatasetError(
+            f"{len(stale)} rendered documents predate render version {RENDER_VERSION} (EDGAR wrapper not "
+            "stripped); run: python -m quorum.cli build-dataset --step render"
+        )
     rng = random.Random(settings.dataset.seed)
     plans = plan_packets(ok_rows, splits, settings, rng)
 
@@ -379,6 +397,7 @@ def build_packets(settings: Settings) -> PacketsResult:
                 "split": plan.split,
                 "page_count": page_count,
                 "size_mb": size_mb,
+                "render_version": RENDER_VERSION,
                 "docs": [_doc_entry(row, s, e) for row, (s, e) in zip(plan.docs, ranges, strict=True)],
             }
         )

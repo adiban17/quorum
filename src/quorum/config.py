@@ -6,7 +6,7 @@ import logging
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator, model_validator
@@ -36,6 +36,9 @@ class PathsSettings(BaseModel):
     packets_dir: Path = Path("data/packets")
     eml_outbox_dir: Path = Path("data/eml_outbox")
     inbox_dir: Path = Path("data/inbox")
+    processed_dir: Path = Path("data/processed")
+    models_dir: Path = Path("models")
+    features_dir: Path = Path("data/features")
     sector_map: Path = Path("config/sector_map.csv")
     analysts_csv: Path = Path("config/analysts.csv")
 
@@ -105,6 +108,14 @@ class IngestSettings(BaseModel):
     max_pdf_pages: int = Field(400, ge=1)
 
 
+SplitMethod = Literal["rules", "pairwise", "hybrid", "llm"]
+
+
+class SplitSettings(BaseModel):
+    method: SplitMethod = "pairwise"
+    cv_folds: int = Field(5, ge=2)  # grouped (company) folds for out-of-fold validation in train-splitter
+
+
 class ReconcileSettings(BaseModel):
     match_threshold: float = Field(92, ge=0, le=100)  # rapidfuzz token_sort_ratio, 0-100
     review_threshold: float = Field(80, ge=0, le=100)
@@ -149,6 +160,7 @@ class Settings(BaseSettings):
     dataset: DatasetSettings = Field(default_factory=DatasetSettings)
     mail: MailSettings = Field(default_factory=MailSettings)
     ingest: IngestSettings = Field(default_factory=IngestSettings)
+    split: SplitSettings = Field(default_factory=SplitSettings)
     reconcile: ReconcileSettings = Field(default_factory=ReconcileSettings)
 
     @field_validator("sec_user_agent")

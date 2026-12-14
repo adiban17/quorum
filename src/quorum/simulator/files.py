@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +17,16 @@ class DatasetError(RuntimeError):
     """A dataset input file is missing or unusable (an earlier build step has not run)."""
 
 
-def read_jsonl(path: Path, fields: Sequence[str]) -> list[Row]:
+def read_jsonl(path: Path, fields: Sequence[str], optional: Mapping[str, Any] | None = None) -> list[Row]:
     """Read a JSON Lines table (missing file = empty), each row rebuilt with exactly `fields` in order.
 
-    Raises ValueError naming the file and line for invalid JSON or a row missing any field.
+    Fields named in `optional` may be absent (older files) and then take the given default.
+    Raises ValueError naming the file and line for invalid JSON or a row missing a required field.
     """
     if not path.exists():
         return []
+    defaults = dict(optional or {})
+    required = [name for name in fields if name not in defaults]
     rows: list[Row] = []
     for line_no, text in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not text.strip():
@@ -32,17 +35,19 @@ def read_jsonl(path: Path, fields: Sequence[str]) -> list[Row]:
             row = json.loads(text)
         except ValueError as exc:
             raise ValueError(f"{path} line {line_no}: not valid JSON") from exc
-        if not isinstance(row, dict) or not set(fields) <= row.keys():
-            raise ValueError(f"{path} line {line_no}: missing fields, expected {list(fields)}")
-        rows.append({name: row[name] for name in fields})
+        if not isinstance(row, dict) or not set(required) <= row.keys():
+            raise ValueError(f"{path} line {line_no}: missing fields, expected {list(required)}")
+        rows.append({name: row.get(name, defaults.get(name)) for name in fields})
     return rows
 
 
-def require_jsonl(path: Path, fields: Sequence[str], step: str) -> list[Row]:
+def require_jsonl(
+    path: Path, fields: Sequence[str], step: str, optional: Mapping[str, Any] | None = None
+) -> list[Row]:
     """Like read_jsonl, but a missing file raises DatasetError naming the build step that writes it."""
     if not path.exists():
         raise DatasetError(f"{path} not found; run: python -m quorum.cli build-dataset --step {step}")
-    return read_jsonl(path, fields)
+    return read_jsonl(path, fields, optional)
 
 
 def write_jsonl(path: Path, rows: Iterable[Row], sort_key: Callable[[Row], Any] | None = None) -> int:

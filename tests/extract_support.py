@@ -358,7 +358,7 @@ def write_eval_dataset(settings, specs: Sequence[TenkSpec]) -> None:
     """manifest.jsonl + packet PDFs in packets_dir, and rendered.jsonl + rendered 10-K PDFs in pdf_dir."""
     from quorum.simulator.files import write_jsonl
     from quorum.simulator.packets import KIND_FULL, manifest_path
-    from quorum.simulator.render import rendered_path
+    from quorum.simulator.render import RENDER_VERSION, rendered_path
 
     entries, rendered = [], []
     for spec in specs:
@@ -371,6 +371,7 @@ def write_eval_dataset(settings, specs: Sequence[TenkSpec]) -> None:
         entries.append({
             "packet_id": spec.packet_id, "file": file, "attachment_name": "scan0001.pdf", "sha256": "0" * 64,
             "kind": KIND_FULL, "split": spec.split, "page_count": n + 1, "size_mb": 0.01,
+            "render_version": RENDER_VERSION,
             "docs": [
                 {"start_page": 1, "end_page": n, "doc_type": "10-K", "raw_type": "10-K", **common},
                 {"start_page": n + 1, "end_page": n + 1, "doc_type": "EX-21", "raw_type": "EX-21", **common},
@@ -383,7 +384,7 @@ def write_eval_dataset(settings, specs: Sequence[TenkSpec]) -> None:
         rendered.append({
             **common, "sector": "Technology", "sequence": 1, "doc_type": "10-K", "raw_type": "10-K",
             "filename": "acme-10k.htm", "path": f"{spec.accession}/001_10-K_acme-10k.htm", "is_main": True,
-            "pdf_path": relative, "page_count": rendered_count, "status": "ok", "error": None,
+            "pdf_path": relative, "page_count": rendered_count, "status": "ok", "error": None, "render_version": RENDER_VERSION,
         })
     write_jsonl(manifest_path(settings), entries)
     if not rendered_path(settings).exists() or rendered:

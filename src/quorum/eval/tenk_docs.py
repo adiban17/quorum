@@ -15,7 +15,7 @@ from quorum.eval.dataset_stats import load_manifest
 from quorum.fileio import write_atomic
 from quorum.simulator.files import Row, read_jsonl
 from quorum.simulator.packets import KIND_FULL
-from quorum.simulator.render import RENDER_FIELDS, STATUS_OK, rendered_path
+from quorum.simulator.render import RENDER_FIELDS, RENDER_OPTIONAL, STATUS_OK, rendered_path
 
 TENK = "10-K"
 
@@ -83,7 +83,7 @@ def template_path(settings: Settings) -> Path:
 
 def rendered_main_pdfs(settings: Settings) -> dict[str, Path]:
     """Accession -> the rendered main-document PDF (status ok), the file the labels are read from."""
-    rows: list[Row] = read_jsonl(rendered_path(settings), RENDER_FIELDS)
+    rows: list[Row] = read_jsonl(rendered_path(settings), RENDER_FIELDS, RENDER_OPTIONAL)
     return {
         row["accession"]: settings.paths.pdf_dir / row["pdf_path"]
         for row in rows

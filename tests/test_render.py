@@ -263,10 +263,10 @@ def test_render_error_gets_a_fresh_page(sec_settings: Settings, monkeypatch: pyt
     )
     real = render._render_page
 
-    def flaky(page, raw_path: Path) -> bytes:
+    def flaky(page, raw_path: Path, scratch_dir: Path) -> bytes:
         if raw_path.name.endswith("doc2.htm"):
             raise RuntimeError("boom")
-        return real(page, raw_path)
+        return real(page, raw_path, scratch_dir)
 
     monkeypatch.setattr(render, "_render_page", flaky)
 

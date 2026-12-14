@@ -13,6 +13,7 @@ from quorum.simulator.packets import (
     KIND_FULL,
     KIND_SINGLE,
     MANIFEST_FIELDS,
+    PACKET_OPTIONAL,
     SPLIT_FIELDS,
     SPLIT_TEST,
     SPLIT_TRAIN,
@@ -38,7 +39,7 @@ class DatasetStats:
 
 
 def load_manifest(settings: Settings) -> list[Row]:
-    return require_jsonl(manifest_path(settings), MANIFEST_FIELDS, "packets")
+    return require_jsonl(manifest_path(settings), MANIFEST_FIELDS, "packets", PACKET_OPTIONAL)
 
 
 def compute_stats(settings: Settings) -> DatasetStats:
