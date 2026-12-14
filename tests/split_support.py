@@ -158,15 +158,18 @@ def packet_docs(docs: Sequence[Sequence[PageSpec]]) -> tuple[list[PageSpec], lis
 
 def write_manifest(
     settings: Settings,
-    packets: Sequence[tuple[str, str, str, list[tuple[str, list[PageSpec]]]]],
+    packets: Sequence[tuple[str, str, str, list]],
     sectors: dict[str, str] | None = None,
 ) -> list[dict]:
-    """packets = (packet_id, kind, split, [(ticker, pages of one doc), ...]).
+    """packets = (packet_id, kind, split, [(ticker, pages of one doc[, SEC type]), ...]).
 
-    Writes the packet PDFs, manifest.jsonl and splits.jsonl (sector from sectors, default "Tech")."""
+    Writes the packet PDFs, manifest.jsonl and splits.jsonl (sector from sectors, default "Tech"). The SEC
+    type defaults to "X"; each packet gets its own accession."""
     entries = []
     company_split: dict[str, str] = {}
-    for packet_id, kind, split, docs in packets:
+    for number, (packet_id, kind, split, raw_docs) in enumerate(packets, start=1):
+        docs = [(d[0], d[1]) for d in raw_docs]
+        raw_types = [d[2] if len(d) > 2 else "X" for d in raw_docs]
         pages, ranges = packet_docs([doc for _ticker, doc in docs])
         relative = f"pdf/{packet_id}.pdf"
         path = write_pdf(settings.paths.packets_dir / relative, pages)
@@ -188,14 +191,14 @@ def write_manifest(
                         "start_page": start,
                         "end_page": end,
                         "doc_type": "OTHER",
-                        "raw_type": "X",
+                        "raw_type": raw_type,
                         "cik": "0000000001",
                         "ticker": ticker,
-                        "accession": "0000000001-24-000001",
+                        "accession": f"0000000001-24-{number:06d}",
                         "form": "10-K",
                         "report_date": None,
                     }
-                    for (ticker, _doc), (start, end) in zip(docs, ranges, strict=True)
+                    for (ticker, _doc), (start, end), raw_type in zip(docs, ranges, raw_types, strict=True)
                 ],
             }
         )

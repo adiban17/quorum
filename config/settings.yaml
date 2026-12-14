@@ -44,6 +44,10 @@ split:
   method: pairwise                 # rules | pairwise | hybrid | llm
   cv_folds: 5                      # train-splitter: company folds (sector-stratified) for validation
 
+classify:
+  review_confidence: 0.6           # top class probability below this sets documents.needs_review
+  cv_folds: 5                      # train-classifier: company folds (sector-stratified) for choosing C
+
 reconcile:
   match_threshold: 92              # token_sort_ratio (0-100) at or above: MATCHED
   review_threshold: 80             # at or above (below match_threshold): NEEDS_REVIEW, else UNMATCHED

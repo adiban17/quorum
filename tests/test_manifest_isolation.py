@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "quorum"
-PIPELINE_PACKAGES = ("split", "pipeline")
+PIPELINE_PACKAGES = ("split", "pipeline", "classify")
 
 
 def _python_files(package: str) -> list[Path]:
@@ -44,6 +44,6 @@ def test_training_and_evaluation_read_the_manifest_through_quorum_eval() -> None
     for name in ("split_data.py",):
         text = (SRC / "eval" / name).read_text(encoding="utf-8")
         assert "load_manifest" in text
-    for name in ("train_splitter.py", "split_eval.py"):
+    for name in ("train_splitter.py", "split_eval.py", "train_classifier.py", "classify_eval.py"):
         text = (SRC / "eval" / name).read_text(encoding="utf-8")
         assert "quorum.eval.split_data" in text
