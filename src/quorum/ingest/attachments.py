@@ -33,6 +33,8 @@ from quorum.paths import to_data_rel
 
 logger = logging.getLogger(__name__)
 
+STAGE_INGEST = "ingest"  # current_stage of a packet that FAILED its PDF check at ingest
+
 ZIP_MAGIC = b"PK\x03\x04"
 PDF_MAGIC = b"%PDF-"
 PDF_MAGIC_WINDOW = 1024
@@ -261,6 +263,7 @@ class _EmailWriter:
             path=attachment.path,
             page_count=check.page_count,
             status=check.status,
+            current_stage=STAGE_INGEST if check.status == PacketStatus.FAILED else None,
             error=check.error,
         )
         self.session.add(packet)

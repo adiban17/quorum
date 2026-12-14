@@ -25,9 +25,9 @@ from quorum.eval.statement_pages_eval import (
 )
 from quorum.eval.tenk_docs import TenkListing, list_tenks
 from quorum.export.excel import default_path, export_extractions
-from quorum.extract.llm import provider_for
 from quorum.extract.schema import ALL_FIELDS, DocumentExtraction
 from quorum.extract.stage import extract_pages
+from quorum.llm.provider import get_provider
 from quorum.simulator.packets import SPLIT_TEST, SPLIT_TRAIN
 
 logger = logging.getLogger("quorum.cli")
@@ -88,7 +88,7 @@ def _cmd_extract_doc(args: argparse.Namespace, settings: Settings) -> int:
             logger.error("extract-doc: %s has %d pages; %d-%d is out of range", path, pdf.page_count, first, last)
             return EXIT_FAILURES
         result = extract_pages(
-            pdf, first, last, settings=settings, provider=provider_for(settings), log_context=str(path)
+            pdf, first, last, settings=settings, provider=get_provider(settings), log_context=str(path)
         )
     for line in format_extraction(result, path):
         logger.info(line)

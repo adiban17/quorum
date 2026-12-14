@@ -180,7 +180,8 @@
   in-progress packet statuses, neutral for statements, extraction methods and email sources.
 - Metrics page reads settings.project_root/reports/{split_eval,classify_eval,extract_eval,metrics}.json; a missing
   file shows "Not generated yet.", a malformed one a warning. Control's "Process now" calls
-  quorum.pipeline.orchestrator.run_once() with no arguments when it exists, else shows "Pipeline not built yet."
+  quorum.pipeline.orchestrator.run_once(engine=<the UI's engine>) when it exists (so it processes the database
+  the page shows, QUORUM_UI_DB included), else shows "Pipeline not built yet."
 - Stored file paths: every path written to the database is a POSIX string relative to settings.paths.data_dir
   (e.g. inbox/12/1_scan0001.pdf). quorum.paths.to_data_rel writes them and resolve_data_path opens them; it
   raises DataPathError for an absolute value or one that resolves outside data_dir. Every phase (ingest now,
@@ -665,3 +666,69 @@
   0.981; weakest class EX-99 (recall 0.808, F1 0.894). Top confusions: EX-99 -> EX-21 (3), 10-K -> 10-Q (2),
   EX-99 -> OTHER (2), OTHER -> EX-10 (1). 82 documents (8.3%) fall below 0.6 (accuracy 0.915 there vs 0.999
   above). Test (eval-classify) not run yet.
+- Orchestration (quorum.pipeline.orchestrator): process_packet(session, packet_id, settings, models=None,
+  from_stage=None) runs split -> classify -> extract -> reconcile -> route, starting from the packet's status:
+  RECEIVED split, SPLIT classify, CLASSIFIED extract, EXTRACTED reconcile, RECONCILED route; ROUTED and FAILED are
+  final. Each stage sets the packet's status (SPLIT, CLASSIFIED, EXTRACTED, RECONCILED, ROUTED) and current_stage
+  (split, classify, extract, reconcile, route) and clears error. The stages are the existing ones through the
+  packet-level wrappers in pipeline/stages.py; each already deletes its own earlier output (split_packet the
+  packet's documents, cascading; extract_document the document's statement pages and rules/llm rows;
+  reconcile_document its reconciliation; route_document undecided assignments; classify overwrites), so a re-run
+  never duplicates rows. route_packet first deletes the undecided assignments of all the packet's documents, so a
+  document that lost its reconciliation loses its stale assignment too.
+- Pipeline transactions: one transaction per stage. The stage's writes, the packet status/current_stage and its
+  pipeline event commit together. On an exception the stage is rolled back completely, the traceback is logged
+  with packet_id, then the packet is set FAILED (current_stage = the stage, error "<stage>: <Type>: <message>")
+  with a FAILED event and duration_ms, committed in a fresh transaction; the packet stops and the run goes on.
+  This keeps the SQLite write lock to one stage, so UI writes wait at most for the current stage (busy_timeout
+  5000), and a worker killed mid-packet (KeyboardInterrupt, any BaseException: the stage rolls back and the
+  exception propagates) resumes from the next stage on its next round. process_packet commits and rolls back
+  itself, unlike the flush-only stages.
+- Events: classify, extract, reconcile and route each write one OK or FAILED event with duration_ms and a short
+  message; split_packet keeps writing its own STARTED / OK / FAILED events, and its own FAILED outcome is
+  committed as it is (StageRecorded). Heartbeats: packet_id NULL, stage "worker", status heartbeat, the round
+  summary as message, one per worker round.
+- Stage coverage: extract, reconcile and route run on every document of the packet; the document stages decide
+  (extract_document only extracts 10-Ks and clears stale machine rows of the rest; reconcile_document gives 10-K a
+  full reconciliation, 10-Q / 8-K an entity-only one, others none; route_document routes only reconciled
+  documents). Exhibits therefore end with no reconciliation and no assignment; an unmatched 8-K goes to review.
+- Models: load_models(settings) = get_splitter (rules with a WARNING when the model is missing), load_classifier
+  and quorum.llm.provider.get_provider, loaded once per run and only when a packet is pending. A missing or
+  unusable classifier is a ConfigError (run train-classifier) raised before any packet is touched, never a FAILED
+  packet. extract/llm.py's provider_for is gone; extraction and extract-doc use get_provider (LLM_PROVIDER=none,
+  the default, means no LLM calls).
+- Ingest stage name: a packet that fails its PDF check at ingest gets current_stage "ingest", so every FAILED
+  packet names its stage.
+- reprocess(settings, engine, packet_id, from_stage): from_stage resets the packet to the status before that
+  stage (RECEIVED for split) and clears error, committed first; then the stages run with the same per-stage
+  commits. A stage after split needs documents (else ReprocessError); unknown ids raise LookupError. Human
+  extractions survive extract (existing rule) and decided assignments survive route; re-splitting deletes the
+  documents and so everything under them, human rows and decisions included.
+- Worker (quorum.pipeline.worker): run_round(settings, engine, source) = run_ingest (one transaction per email,
+  mark_done after its commit; a SourceError is logged and recorded and the round still processes packets) ->
+  process_pending (every packet not ROUTED/FAILED, by id, each in its own session) -> export_extractions to
+  reports/extractions.xlsx (a failure is only a WARNING) -> heartbeat. run_worker loops with stop.wait(interval);
+  the first Ctrl+C sets a stop flag checked before each packet (the current packet finishes, the loop ends), a
+  second raises KeyboardInterrupt. Ingest finishes the emails it has already fetched before the flag is seen.
+- run_once: quorum.pipeline.orchestrator.run_once(settings=None, source="eml", engine=None, models=None) wraps
+  worker.run_once. Every argument has a default: get_settings(), get_engine() (settings.paths.db_path) and the
+  .eml folder source (real mail only when asked). The Control page passes engine=<its cached engine>, so "Process
+  now" ingests and processes into the database the page shows (QUORUM_UI_DB when set). Emails sent by send-emails
+  have no "[DEMO]" subject, so processing them into a demo DB makes it a non-demo DB: the page's reset and
+  seed --reset then refuse it, as for any DB holding real emails. Its result's str() is the one-line round
+  summary the page shows.
+- Pipeline CLI (quorum/cli_pipeline.py, logger "quorum.cli", registered by cli.build_parser): worker --source
+  imap|eml --interval 20 [--once]; run-once --source imap|eml; reprocess --packet ID --from-stage
+  split|classify|extract|reconcile|route; reset-demo [--yes]. Exit codes: run-once (and worker --once) 0 clean, 1
+  when an email was rolled back, the mail source failed or a packet FAILED in the round (packets FAILED at ingest
+  are recorded data, not round failures), 2 ConfigError; worker 0 after Ctrl+C, 1 after a second Ctrl+C;
+  reprocess 0 when the packet ends ROUTED, 1 when it ends FAILED or the id / stage start is refused; reset-demo 0
+  cleared, 1 cancelled.
+- reset-demo (quorum.pipeline.reset.reset_pipeline): asks for "yes" (--yes skips; EOF is no). In one transaction
+  it deletes pipeline_events (heartbeats included), assignments, field_checks, reconciliations, extractions (human
+  included), statement_pages, documents, packets, attachments and emails; companies, sec_filings, xbrl_facts and
+  config/analysts.csv are kept. Then it empties inbox_dir and processed_dir (both must be inside data_dir, else
+  ConfigError; the folders stay) and logs the rows and files removed. It does not touch eml_outbox_dir or
+  packets_dir/sent_log.jsonl, so send-emails still skips packets it already sent.
+- SQLite concurrency: make_engine already sets journal_mode=WAL, busy_timeout=5000 and foreign_keys=ON on every
+  connection (worker, CLI and the UI's engine), so Streamlit reads while the worker writes.

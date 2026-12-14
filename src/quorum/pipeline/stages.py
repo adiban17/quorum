@@ -1,4 +1,10 @@
-"""Individual pipeline stages. Each takes a Session, flushes and never commits; the caller commits."""
+"""Individual pipeline stages. Each takes a Session, flushes and never commits; the orchestrator commits.
+
+split_packet is the split stage itself. The packet-level wrappers below (classify_packet, extract_packet,
+reconcile_packet, route_packet) run an existing document stage over every document of a packet and return the
+message for the stage's pipeline event; they raise on any error. Each document stage already deletes its own
+earlier output, so a wrapper can always be re-run.
+"""
 
 from __future__ import annotations
 
@@ -6,23 +12,36 @@ import logging
 import shutil
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from quorum.config import Settings
-from quorum.db.models import Document, Packet, PipelineEvent
-from quorum.db.status import EventStatus, PacketStatus
+from quorum.classify.doc_classifier import ClassifierModelError, load_classifier
+from quorum.classify.stage import Classifier, classify_document
+from quorum.config import ConfigError, Settings
+from quorum.db.models import Assignment, Document, Packet, PipelineEvent
+from quorum.db.status import EventStatus, PacketStatus, Queue
+from quorum.extract.llm import JsonLlm
+from quorum.extract.schema import ALL_FIELDS
+from quorum.extract.stage import extract_document
+from quorum.llm.provider import get_provider
 from quorum.paths import resolve_data_path, to_data_rel
 from quorum.pdfutils.pages import extract_page_features
+from quorum.reconcile.stage import reconcile_document
+from quorum.route.assign import route_document
 from quorum.split import check_processed_dir, get_splitter
 from quorum.split.base import Range, Splitter, starts_to_ranges, write_documents
 
 logger = logging.getLogger(__name__)
 
 STAGE_SPLIT = "split"
+STAGE_CLASSIFY = "classify"
+STAGE_EXTRACT = "extract"
+STAGE_RECONCILE = "reconcile"
+STAGE_ROUTE = "route"
 SPLITTABLE = (PacketStatus.RECEIVED, PacketStatus.SPLIT)
 
 OUTCOME_SPLIT, OUTCOME_FAILED, OUTCOME_SKIPPED, OUTCOME_MISSING = "split", "failed", "skipped", "missing"
@@ -128,3 +147,110 @@ def split_packet(
     session.flush()
     logger.info("split: packet %s -> %s in %d ms", packet_id, message, ms)
     return SplitOutcome(packet_id, OUTCOME_SPLIT, documents=len(ranges), method=splitter.method)
+
+
+# --------------------------------------------------------------------------- packet-level stages
+
+
+@dataclass(frozen=True)
+class PipelineModels:
+    """What the stages need, loaded once per run: the splitter, the document classifier and the LLM (or None)."""
+
+    splitter: Splitter
+    classifier: Classifier
+    provider: JsonLlm | None = None
+
+
+def load_models(settings: Settings) -> PipelineModels:
+    """get_splitter (rules with a WARNING when the model is missing), the saved classifier and get_provider.
+
+    A missing or unusable classifier raises ConfigError, so it stops the run instead of failing every packet."""
+    try:
+        classifier = load_classifier(settings)
+    except (FileNotFoundError, ClassifierModelError) as exc:
+        raise ConfigError(f"document classifier unusable: {exc} (run train-classifier)") from exc
+    return PipelineModels(get_splitter(settings), classifier, get_provider(settings))
+
+
+class StageRecorded(RuntimeError):
+    """The stage already marked the packet FAILED and wrote its FAILED event (split_packet); commit as it is."""
+
+
+def _document_ids(session: Session, packet_id: int) -> list[int]:
+    return list(
+        session.scalars(
+            select(Document.id).where(Document.packet_id == packet_id).order_by(Document.doc_index, Document.id)
+        )
+    )
+
+
+def split_stage(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:
+    """split_packet; a failed split (already recorded by split_packet) raises StageRecorded."""
+    outcome = split_packet(session, packet.id, settings, models.splitter)
+    if outcome.outcome == OUTCOME_FAILED:
+        raise StageRecorded(outcome.message or "split failed")
+    if outcome.outcome != OUTCOME_SPLIT:
+        raise RuntimeError(f"split {outcome.outcome}: {outcome.message}")
+    return f"{outcome.documents} documents ({outcome.method})"
+
+
+def classify_packet(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:
+    """classify_document on every document of the packet."""
+    ids = _document_ids(session, packet.id)
+    types: list[str] = []
+    review = 0
+    for document_id in ids:
+        outcome = classify_document(session, document_id, settings, models.classifier)
+        types.append(outcome.doc_type or "?")
+        review += int(outcome.needs_review)
+    message = f"{len(ids)} documents: {', '.join(types) or 'none'}"
+    return message + (f" ({review} need review)" if review else "")
+
+
+def extract_packet(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:
+    """extract_document on every document: 10-Ks are extracted, the others only lose stale machine rows."""
+    tenks = 0
+    found: list[str] = []
+    for document_id in _document_ids(session, packet.id):
+        result = extract_document(session, document_id, settings, models.provider)
+        if result is not None:
+            tenks += 1
+            found.append(f"{len(result.found())}/{len(ALL_FIELDS)}")
+    if not tenks:
+        return "no 10-K documents"
+    return f"{tenks} 10-K: " + ", ".join(f"{part} fields" for part in found)
+
+
+def reconcile_packet(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:
+    """reconcile_document on every document (10-K full; 10-Q / 8-K entity only; others get no reconciliation)."""
+    statuses: Counter[str] = Counter()
+    skipped = 0
+    for document_id in _document_ids(session, packet.id):
+        reconciliation = reconcile_document(session, document_id, settings)
+        if reconciliation is None:
+            skipped += 1
+        else:
+            statuses[str(reconciliation.filing_status)] += 1
+    parts = [f"{count} {status}" for status, count in sorted(statuses.items())]
+    if skipped:
+        parts.append(f"{skipped} not reconciled")
+    return ", ".join(parts) or "no documents"
+
+
+def route_packet(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:
+    """Delete the packet's undecided assignments, then route_document on every document."""
+    ids = _document_ids(session, packet.id)
+    if ids:
+        session.execute(
+            delete(Assignment).where(Assignment.document_id.in_(ids), Assignment.decision.is_(None))
+        )
+        session.expire_all()
+    assigned = review = 0
+    for document_id in ids:
+        assignment = route_document(session, document_id, settings)
+        if assignment is not None:
+            assigned += 1
+            review += int(assignment.queue == Queue.REVIEW)
+    not_routed = len(ids) - assigned
+    message = f"{assigned} assigned ({review} review)"
+    return message + (f", {not_routed} not routed" if not_routed else "")
