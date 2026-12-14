@@ -17,11 +17,14 @@ from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
 from quorum.db.status import EmailSource, PacketStatus
+from quorum.eval.classify_eval import eval_classify, format_classify_eval
 from quorum.eval.dataset_stats import compute_stats, format_stats
 from quorum.eval.split_diagnose import DEFAULT_TOP as DIAGNOSE_TOP
 from quorum.eval.split_diagnose import METHODS as DIAGNOSE_METHODS
 from quorum.eval.split_diagnose import diagnose, diagnose_oof
 from quorum.eval.split_eval import evaluate_split, format_split_eval
+from quorum.eval.train_classifier import format_train_result as format_classifier_result
+from quorum.eval.train_classifier import train_classifier
 from quorum.eval.train_splitter import format_train_result, train_splitter
 from quorum.ingest.run import IngestSummary, run_ingest
 from quorum.ingest.sources import EmlFolderSource, ImapSource, MailSource, SourceError
@@ -382,6 +385,21 @@ def _cmd_eval_split(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_FAILURES if result.errors else EXIT_OK
 
 
+# --------------------------------------------------------------------------- classification
+
+
+def _cmd_train_classifier(args: argparse.Namespace, settings: Settings) -> int:
+    result = train_classifier(settings, progress=_packet_progress("train-classifier text"), log=logger.info)
+    _log_lines(format_classifier_result(result))
+    return EXIT_OK
+
+
+def _cmd_eval_classify(args: argparse.Namespace, settings: Settings) -> int:
+    result = eval_classify(settings, progress=_packet_progress("eval-classify text"))
+    _log_lines(format_classify_eval(result))
+    return EXIT_FAILURES if result.errors else EXIT_OK
+
+
 def format_split_summary(outcomes: Sequence[SplitOutcome], method: str) -> list[str]:
     split = [o for o in outcomes if o.outcome == OUTCOME_SPLIT]
     others = [o for o in outcomes if o.outcome != OUTCOME_SPLIT]
@@ -516,6 +534,16 @@ def build_parser() -> argparse.ArgumentParser:
         "eval-split", help="Evaluate every available splitter on the test packets."
     )
     evaluate.set_defaults(handler=_cmd_eval_split)
+
+    train_cls = commands.add_parser(
+        "train-classifier", help="Train the document-type classifier on the train documents."
+    )
+    train_cls.set_defaults(handler=_cmd_train_classifier)
+
+    eval_cls = commands.add_parser(
+        "eval-classify", help="Evaluate the document-type classifier on the test documents (run once)."
+    )
+    eval_cls.set_defaults(handler=_cmd_eval_classify)
 
     diagnose_cmd = commands.add_parser(
         "diagnose-split",
