@@ -232,3 +232,95 @@ def test_row_labels_missing_key_raises(tmp_path: Path) -> None:
     path.write_text("fields: {}\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="row_labels"):
         load_row_labels(path)
+
+
+# --------------------------------------------------------------------------- real layouts (train-split tuning)
+
+
+def _income(rows: list) -> list:
+    return ["CONSOLIDATED STATEMENTS OF INCOME", "(Millions, except per share amounts)", Years(2024, 2023, 2022),
+            Row("Total revenues", ["391,035", "383,285", "394,328"]), *rows,
+            *[Row(f"Expense line {i}", [f"{i},111", f"{i},222", f"{i},333"]) for i in range(1, 6)]]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        ["EARNINGS PER SHARE", Row("- Basic", ["9.76", "11.40", "18.36"]), Row("- Diluted", ["9.72", "11.36", "18.28"])],
+        ["Earnings per share", Row("Assuming dilution", ["9.72", "3.30", "3.10"])],  # NEE
+        ["Earnings per share", Row("Basic and Diluted", ["9.72", "3.30", "3.10"])],  # DUK
+        [Row("Earnings per Common Share Assuming Dilution Attributable to Acme", ["9.72", "6.74", "1.51"])],  # MRK
+        ["Earnings per common share—diluted",  # PFE: a diluted heading, then the rows under it
+         Row("Income attributable to Acme common shareholders", ["9.72", "0.37", "5.47"])],
+    ],
+)
+def test_eps_diluted_wordings(rows: list, sec_settings: Settings) -> None:
+    assert value(run([_income(rows)], sec_settings), "eps_diluted") == Decimal("9.72")
+
+
+def test_eps_prefers_net_income_row_over_continuing_operations(sec_settings: Settings) -> None:  # OXY
+    rows = ["PER COMMON SHARE",
+            Row("Income from continuing operations—diluted", ["2.26", "3.90", "11.40"]),
+            Row("Discontinued operations—diluted", ["0.18", "0.00", "0.00"]),
+            Row("Net income attributable to common stockholders—diluted", ["2.44", "3.90", "11.40"])]
+    assert value(run([_income(rows)], sec_settings), "eps_diluted") == Decimal("2.44")
+
+
+def test_net_income_to_common_stockholders_excluded(sec_settings: Settings) -> None:  # OXY
+    rows = [Row("NET INCOME", ["3,078", "4,696", "13,304"]),
+            Row("Preferred stock dividends", ["(701)", "(734)", "(1,040)"]),
+            Row("NET INCOME ATTRIBUTABLE TO COMMON STOCKHOLDERS", ["2,377", "3,962", "12,264"])]
+    assert value(run([_income(rows)], sec_settings), "net_income") == 3_078 * M
+
+
+def test_net_income_loss_attributable_to_company(sec_settings: Settings) -> None:  # CVX, INTC
+    rows = [Row("Net Income (Loss)", ["12,485", "21,411", "35,608"]),
+            Row("Net Income (Loss) Attributable to Acme Corporation", ["12,299", "21,369", "35,465"])]
+    assert value(run([_income(rows)], sec_settings), "net_income") == 12_299 * M
+
+
+def test_label_with_a_note_reference(sec_settings: Settings) -> None:  # JNJ, LLY
+    page = balance_page()
+    page[page.index(next(r for r in page if isinstance(r, Row) and r.label.startswith("Cash")))] = Row(
+        "Cash and cash equivalents (Notes 1 and 2)", ["29,943", "29,965"]
+    )
+    assert value(run([page], sec_settings), "cash_and_equivalents") == 29_943 * M
+
+
+def test_unlabelled_total_assets_before_liabilities(sec_settings: Settings) -> None:  # MRK
+    page = [line for line in balance_page() if not (isinstance(line, Row) and line.label == "Total assets")]
+    page += [Row("", pick(TOTAL_ASSETS, (2024, 2023))), "Liabilities and Equity", Row("Accounts payable", ["1", "2"])]
+    found = run([page], sec_settings).fields["total_assets"]
+    assert found is not None and found.value == 364_980 * M and found.confidence == 0.75
+
+
+def test_unlabelled_total_assets_with_liabilities_on_next_page(sec_settings: Settings) -> None:  # ABT
+    first = [line for line in balance_page() if not (isinstance(line, Row) and line.label == "Total assets")]
+    first += [Row("", pick(TOTAL_ASSETS, (2024, 2023))), "44"]  # the total, then the page number
+    second = ["Table of Contents", "Acme Corporation", "CONSOLIDATED BALANCE SHEETS (continued)", "(In millions)",
+              Years(2024, 2023), "Liabilities and Shareholders' Investment",
+              *balance_continuation_page()[2:]]
+    found = run([first, second], sec_settings).fields["total_assets"]
+    assert found is not None and found.value == 364_980 * M and found.page_no == 2
+
+
+def test_unlabelled_row_not_before_liabilities_is_ignored(sec_settings: Settings) -> None:
+    page = [line for line in balance_page() if not (isinstance(line, Row) and line.label == "Total assets")]
+    page += [Row("", pick(TOTAL_ASSETS, (2024, 2023))), Row("Goodwill", ["1", "2"])]
+    assert run([page], sec_settings).fields["total_assets"] is None
+
+
+def test_choose_column_prefers_the_fuller_column_under_one_year() -> None:  # JNJ
+    table = ParsedTable(column_centres=[159.0, 500.0, 559.0], column_years={0: 2024, 1: 2024, 2: 2023},
+                        column_counts=[3, 40, 40])
+    assert choose_column(table, 2024) == (1, True)
+
+
+def test_revenue_bank_single_total(sec_settings: Settings) -> None:  # BAC
+    page = ["CONSOLIDATED STATEMENT OF INCOME", "(Dollars in millions)", Years(2024, 2023, 2022),
+            Row("Net interest income", ["56,060", "56,931", "52,462"]),
+            Row("Total noninterest income", ["45,827", "41,256", "42,488"]),
+            Row("Total revenue, net of interest expense", ["101,887", "98,187", "94,950"]),
+            *[Row(f"Expense line {i}", [f"{i},111", f"{i},222", f"{i},333"]) for i in range(1, 6)],
+            Row("Net income", ["27,132", "26,515", "27,528"])]
+    assert value(run([page], sec_settings), "revenue") == 101_887 * M

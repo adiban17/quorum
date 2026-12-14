@@ -209,3 +209,97 @@ def test_ex13_10k_returns_empty_and_logs(caplog: pytest.LogCaptureFixture) -> No
 def test_no_statements_without_ex13_is_not_flagged() -> None:
     texts = [page.get_text() for page in build_pdf([cover_page(), text_page("Item 8. See below.")])]
     assert classify_texts(texts, 1) .ex13 is False
+
+
+# --------------------------------------------------------------------------- real layouts (train-split tuning)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("Johnson & Johnson and subsidiaries consolidated balance sheets", {BALANCE}),  # company name first
+        ("CONSOLIDATED BALANCE SHEETS (continued)", {BALANCE}),
+        ("Consolidated Statements of Cash Flows (In millions)", {CASH_FLOW}),
+        ("Consolidated Income Statement", {INCOME}),  # COP
+        ("Impact of derivatives on the Consolidated balance sheets", set()),  # JPM MD&A table heading
+        ("Amounts Recognized in the Consolidated Balance Sheets", set()),  # DUK note
+        ("ANALYSIS OF THE CONSOLIDATED STATEMENTS OF CASH FLOWS", set()),  # PFE MD&A
+        ("CONSOLIDATED BALANCE SHEETS AND CASH FLOWS ANALYSIS", set()),  # JPM MD&A
+        ("Selected Consolidated balance sheets data", set()),
+        ("our Consolidated Balance Sheets (in millions):", set()),  # CSCO note
+    ],
+)
+def test_title_shape(line: str, expected: set[Statement]) -> None:
+    assert matched_titles([line]) == expected
+
+
+def test_wrapped_title_joins_two_lines() -> None:  # JNJ
+    lines = ["Johnson & Johnson and subsidiaries consolidated statements of", "cash flows", "(Dollars in Millions)"]
+    assert matched_titles(lines) == {CASH_FLOW}
+
+
+def _sparse_statement(title: str) -> list:
+    """A real-looking statement: long labels and a "$" before every first-column figure, which pulls the digit
+    share below 0.25 (PG's statements score 0.18-0.24, JPM's 0.23)."""
+    return [
+        "The Procter & Gamble Company",
+        title,
+        "Amounts in millions except per share amounts; fiscal years ended June 30",
+        Years(2026, 2025, 2024),
+        *[
+            Row(f"Selling, general and administrative expense category number {i}", [f"$ {i},032", "84,284", "84,039"])
+            for i in range(1, 9)
+        ],
+        Row("NET EARNINGS ATTRIBUTABLE TO PROCTER & GAMBLE", ["$ 16,046", "15,974", "14,879"]),
+        Row("TOTAL ASSETS", ["$ 126,521", "125,231", "120,829"]),
+        Row("TOTAL OPERATING ACTIVITIES", ["$ 17,817", "19,846", "19,111"]),
+    ]
+
+
+def test_real_statement_with_low_digit_share_found() -> None:  # PG, JPM
+    pdf = build_pdf([_sparse_statement("Consolidated Statements of Earnings")])
+    share = page_signals(pdf[0].get_text()).digit_share
+    assert 0.12 < share < 0.25
+    assert find_statement_pages(pdf, 1, 1)[INCOME].pages == [1]
+
+
+def test_prose_page_with_title_still_rejected() -> None:
+    prose = [
+        "Consolidated Statements of Earnings",
+        *["Our net earnings increased due to higher pricing and productivity savings in the year." for _ in range(20)],
+    ]
+    pdf = build_pdf([prose])
+    assert page_signals(pdf[0].get_text()).digit_share < 0.12
+    assert find_statement_pages(pdf, 1, 1) == {}
+
+
+def test_title_only_page_hands_title_to_next_page() -> None:  # DUK: the table was pushed to the next page
+    title_only = ["FINANCIAL STATEMENTS", "DUKE ENERGY CORPORATION", "CONSOLIDATED BALANCE SHEETS"]
+    table = [line for line in balance_page() if not isinstance(line, str) or "BALANCE" not in line]
+    pdf = build_pdf([title_only, table])
+    hits = find_statement_pages(pdf, 1, 2)
+    assert hits[BALANCE].pages == [2]
+
+
+def test_title_only_page_does_not_override_next_title() -> None:
+    title_only = ["FINANCIAL STATEMENTS", "CONSOLIDATED BALANCE SHEETS"]
+    pdf = build_pdf([title_only, cash_flow_page()])
+    hits = find_statement_pages(pdf, 1, 2)
+    assert BALANCE not in hits and hits[CASH_FLOW].pages == [2]
+
+
+def test_notes_sentence_near_top_is_not_a_penalty() -> None:  # MRK
+    page = [
+        "Item 8.",
+        "Financial Statements and Supplementary Data.",
+        "the notes to consolidated financial statements, and the report of the auditor",
+        *income_page()[2:],
+    ]
+    pdf = build_pdf([page])
+    assert not page_signals(pdf[0].get_text()).penalty
+    assert find_statement_pages(pdf, 1, 1)[INCOME].pages == [1]
+
+
+def test_notes_heading_is_a_penalty() -> None:
+    page = ["Notes to Consolidated Financial Statements (Continued)", *income_page()[2:]]
+    assert page_signals(build_pdf([page])[0].get_text()).penalty

@@ -20,9 +20,11 @@ def _cells(table: tables.ParsedTable, label: str) -> dict[int, str]:
     return {column: cell.text for column, cell in row.cells.items()}
 
 
-def test_find_tables_path() -> None:
+def test_misaligned_find_tables_rows_fall_back_to_words() -> None:
+    # On unruled text the table finder pairs the "Net sales:" label with the years line above it; such a table is
+    # rejected and the page is read from its words.
     table = read_table(build_pdf([income_page()])[0])
-    assert table.source == "find_tables"
+    assert table.source == "words"
     assert table.column_years == {0: 2024, 1: 2023, 2: 2022}
     assert _cells(table, "Total net sales") == {0: "391,035", 1: "383,285", 2: "394,328"}
     assert _cells(table, "Net sales:") == {}  # the header years are not cells
@@ -123,3 +125,82 @@ def test_row_at() -> None:
                                                 ("Revenue", False), ("2024", True)])
 def test_is_numeric_text(text: str, expected: bool) -> None:
     assert is_numeric_text(text) is expected
+
+
+# --------------------------------------------------------------------------- real layouts (train-split tuning)
+
+
+def test_years_on_the_units_line_with_a_day_number(words_only: None) -> None:  # PG
+    page = [
+        Row("38 The Procter & Gamble Company"),
+        "Consolidated Statements of Earnings",
+        Row("Amounts in millions except per share amounts; fiscal years ended June 30", ["2026", "2025", "2024"]),
+        Row("NET SALES", ["87,032", "84,284", "84,039"]),
+        Row("Cost of products sold", ["43,362", "41,164", "40,848"]),
+        Row("NET EARNINGS", ["16,144", "16,065", "14,974"]),
+    ]
+    table = read_table(build_pdf([page])[0])
+    assert table.column_years == {0: 2026, 1: 2025, 2: 2024}
+    assert _cells(table, "NET SALES")[0] == "87,032"
+
+
+def test_page_number_line_does_not_end_the_header(words_only: None) -> None:  # PG balance sheet
+    page = [
+        Row("The Procter & Gamble Company", ["", "39"]),
+        "Consolidated Balance Sheets",
+        Row("Amounts in millions except stated values; as of June 30", ["2026", "2025"]),
+        Row("Cash and cash equivalents", ["9,942", "9,556"]),
+        Row("Accounts receivable", ["6,056", "6,185"]),
+        Row("TOTAL ASSETS", ["126,521", "125,231"]),
+    ]
+    assert read_table(build_pdf([page])[0]).column_years == {0: 2026, 1: 2025}
+
+
+def test_stray_text_numbers_do_not_make_columns(words_only: None) -> None:
+    rows = [Row(f"Line item {chr(64 + i)}", [f"{i},100", f"{i},200"]) for i in range(1, 12)]
+    page = [Years(2024, 2023), *rows]
+    pdf = build_pdf([page])
+    doc = pymupdf.open()
+    target = doc.new_page(width=612, height=792)
+    target.show_pdf_page(target.rect, pdf, 0)
+    for y in (500, 514):  # text lines whose numbers sit far left of the table's columns
+        target.insert_text((72, y), "Treasury stock (shares held: 1,685.4", fontname=FONT, fontsize=SIZE)
+    table = read_table(pymupdf.open("pdf", doc.tobytes())[0])
+    assert len(table.column_centres) == 2 and table.column_years == {0: 2024, 1: 2023}
+
+
+def test_value_cut_at_the_page_edge_stays_a_cell(words_only: None) -> None:  # CVX
+    page = [Years(2025, 2024, 2023), Row("Other", ["(158)", "(1,784)", "1,0"]),
+            Row("Net Cash Provided by Operating Activities", ["33,939", "31,492", "35,6"]),
+            Row("Capital expenditures", ["(16,394)", "(16,448)", "(15,829)"])]
+    table = read_table(build_pdf([page])[0])
+    assert _cells(table, "Net Cash Provided by Operating Activities") == {0: "33,939", 1: "31,492", 2: "35,6"}
+
+
+def _gilead_page() -> pymupdf.Page:
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    y = 100
+    for label, values in [("", ["2025", "2024"]), ("Total revenues", ["29,443", "28,754"]),
+                          ("Net income attributable to Gilead", ["8,510", "480"])]:
+        page.draw_rect(pymupdf.Rect(60, y - 11, 540, y + 3), color=(0, 0, 0), width=0.5)
+        page.draw_line((380, y - 11), (380, y + 3))
+        page.draw_line((460, y - 11), (460, y + 3))
+        page.insert_text((64, y), label, fontname=FONT, fontsize=SIZE)
+        for value, right in zip(values, (450, 530), strict=True):
+            page.insert_text((_right(value, right), y), value, fontname=FONT, fontsize=SIZE)
+        y += 14
+    y += 20
+    for label, values in [("Basic earnings per share attributable to Gilead", ["6.84", "0.38"]),
+                          ("Diluted earnings per share attributable to Gilead", ["6.78", "0.38"])]:
+        page.insert_text((64, y), label, fontname=FONT, fontsize=SIZE)
+        for value, right in zip(values, (450, 530), strict=True):
+            page.insert_text((_right(value, right), y), value, fontname=FONT, fontsize=SIZE)
+        y += 14
+    return pymupdf.open("pdf", doc.tobytes())[0]
+
+
+def test_lines_below_a_found_table_are_kept() -> None:  # GILD
+    table = read_table(_gilead_page())
+    assert table.source == "find_tables"
+    assert _cells(table, "Diluted earnings per share attributable to Gilead") == {0: "6.78", 1: "0.38"}

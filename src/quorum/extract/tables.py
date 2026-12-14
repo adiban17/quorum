@@ -22,6 +22,7 @@ LINE_TOLERANCE = 3.0  # points: words whose vertical centres are this close shar
 COLUMN_TOLERANCE = 12.0  # points: right edges this close belong to one column
 YEAR_DISTANCE = 60.0  # points: a header year further than this from every column is ignored
 MIN_USABLE_ROWS = 3
+MIN_COLUMN_SHARE = 0.2  # a column needs at least this share of the fullest column's cells (stray text numbers don't)
 YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 _PREFIX_TOKENS = frozenset({"$", "(", "$(", "($"})
 _SUFFIX_TOKENS = frozenset({")", ")%", "%"})
@@ -54,6 +55,7 @@ class ParsedTable:
     rows: list[TableRow] = field(default_factory=list)
     column_centres: list[float] = field(default_factory=list)  # x centre per column, left to right
     column_years: dict[int, int] = field(default_factory=dict)
+    column_counts: list[int] = field(default_factory=list)  # cells per column
     source: str = "words"  # "find_tables" | "words"
 
     def row_at(self, y: float) -> TableRow | None:
@@ -98,6 +100,15 @@ def is_numeric_text(text: str) -> bool:
     return stripped in DASHES or parse_number(text) is not None
 
 
+# Number-shaped text that may not parse, such as a value cut off at the page edge ("35,6"): still a cell, so the
+# numbers before it are not pulled into the label.
+_NUMBER_SHAPED_RE = re.compile(r"^\(?\$?\(?\d(?:[\d,.]*\d)?\)?$")  # ends in a digit: "30," (a date) is not one
+
+
+def _cell_like(text: str) -> bool:
+    return is_numeric_text(text) or bool(_NUMBER_SHAPED_RE.match(text.strip()))
+
+
 def _clean(text: str) -> str:
     return re.sub(r"\s+", "", text).replace("$", "")
 
@@ -109,7 +120,7 @@ def _merge_numeric(pieces: list[_Piece]) -> list[tuple[_Piece, bool]]:
     while index < len(pieces):
         piece = pieces[index]
         text = piece.text.strip()
-        if text in _PREFIX_TOKENS and index + 1 < len(pieces) and is_numeric_text(pieces[index + 1].text):
+        if text in _PREFIX_TOKENS and index + 1 < len(pieces) and _cell_like(pieces[index + 1].text):
             nxt = pieces[index + 1]
             merged = _Piece(text + nxt.text.strip(), _union([piece.rect, nxt.rect]))
             out.append((merged, True))
@@ -123,7 +134,7 @@ def _merge_numeric(pieces: list[_Piece]) -> list[tuple[_Piece, bool]]:
         if text == "$":  # a dollar sign before a dash or at the end of a line
             index += 1
             continue
-        out.append((piece, is_numeric_text(text)))
+        out.append((piece, _cell_like(text)))
         index += 1
     return out
 
@@ -141,24 +152,32 @@ def _split_line(line: _Line) -> None:
 
 
 def _cluster(edges: Sequence[float]) -> list[float]:
-    """Right edges clustered within COLUMN_TOLERANCE; clusters of at least 2 edges, as their mean, sorted."""
+    """Right edges clustered within COLUMN_TOLERANCE, as their mean, sorted. A cluster is a column when it has at
+    least 2 edges and MIN_COLUMN_SHARE of the fullest cluster's edges."""
     clusters: list[list[float]] = []
     for edge in sorted(edges):
         if clusters and edge - sum(clusters[-1]) / len(clusters[-1]) <= COLUMN_TOLERANCE:
             clusters[-1].append(edge)
         else:
             clusters.append([edge])
-    return [sum(c) / len(c) for c in clusters if len(c) >= 2]
+    fullest = max((len(c) for c in clusters), default=0)
+    return [sum(c) / len(c) for c in clusters if len(c) >= max(2, MIN_COLUMN_SHARE * fullest)]
 
 
 def _is_year_piece(piece: _Piece) -> bool:
     return bool(YEAR_RE.fullmatch(piece.text.strip().rstrip(",")))
 
 
+def _is_header_line(line: _Line) -> bool:
+    """Column headings: only years, or at least two years ("... fiscal years ended June 30 2026 2025 2024")."""
+    years = sum(1 for p in line.numbers if _is_year_piece(p))
+    return bool(line.numbers) and (years == len(line.numbers) or years >= 2)
+
+
 def _build(lines: list[_Line], source: str) -> ParsedTable:
     for line in lines:
         _split_line(line)
-    data_lines = [ln for ln in lines if ln.numbers and not all(_is_year_piece(p) for p in ln.numbers)]
+    data_lines = [ln for ln in lines if ln.numbers and not _is_header_line(ln)]
     edges = [p.rect[2] for ln in data_lines for p in ln.numbers]
     columns = _cluster(edges)
     table = ParsedTable(source=source)
@@ -173,7 +192,7 @@ def _build(lines: list[_Line], source: str) -> ParsedTable:
     for line in lines:
         cells: dict[int, Cell] = {}
         label_extra: list[_Piece] = []
-        # A line whose only numbers are years is a column header: it gets no cells (its years head columns).
+        # A header line (years) gets no cells: its years head the columns.
         numbers = line.numbers if id(line) in data_ids else []
         for position, piece in enumerate(numbers):
             nearest = min(range(len(columns)), key=lambda i: abs(columns[i] - piece.rect[2]))
@@ -191,14 +210,17 @@ def _build(lines: list[_Line], source: str) -> ParsedTable:
     table.column_centres = [
         sum(centres[i]) / len(centres[i]) if centres[i] else columns[i] - 15 for i in range(len(columns))
     ]
+    table.column_counts = [len(centres[i]) for i in range(len(columns))]
     table.column_years = _header_years(lines, data_lines, table.column_centres)
     return table
 
 
 def _header_years(lines: list[_Line], data_lines: list[_Line], centres: list[float]) -> dict[int, int]:
-    """Years printed above the first data row (with a label), each given to the nearest column centre. When a
-    column gets years from several header lines, the line closest to the data wins."""
-    first_data = next((ln for ln in data_lines if ln.label), None)
+    """Years printed above the first data row (a labelled line with numbers in at least two columns, or one when
+    the table has a single column), each given to the nearest column centre. When a column gets years from several
+    header lines, the line closest to the data wins."""
+    needed = min(2, len(centres))
+    first_data = next((ln for ln in data_lines if ln.label and len(ln.numbers) >= needed), None)
     if first_data is None:
         return {}
     years: dict[int, tuple[float, int]] = {}
@@ -243,25 +265,34 @@ def _table_lines(page: pymupdf.Page) -> list[_Line] | None:
         return None
     best: list[_Line] | None = None
     best_rows = 0
+    page_words = page.get_text("words")
     for table in found.tables:
         lines: list[_Line] = []
         merged_rows = False
         for row in table.rows:
             pieces = []
+            row_centres: list[float] = []
             for rect in row.cells:
                 if rect is None:
                     continue
-                words = page.get_text("words", clip=pymupdf.Rect(rect))
+                # Words whose centre lies in the cell: a clip would cut a number that overhangs the table's edge.
+                x0, y0, x1, y1 = rect
+                words = [
+                    w for w in page_words if x0 <= (w[0] + w[2]) / 2 <= x1 and y0 <= (w[1] + w[3]) / 2 <= y1
+                ]
                 text = " ".join(w[4] for w in sorted(words, key=lambda w: (w[1], w[0])))
                 if not text:
                     continue
                 centres = [(w[1] + w[3]) / 2 for w in words]
+                row_centres += centres
                 numeric = sum(1 for w in words if is_numeric_text(w[4]))
                 if max(centres) - min(centres) > 2 * LINE_TOLERANCE and numeric:
                     merged_rows = True  # a cell holding numbers from several printed lines: not a real grid
                 if numeric > 1:
                     merged_rows = True
                 pieces.append(_Piece(text, tuple(rect)))  # type: ignore[arg-type]
+            if row_centres and max(row_centres) - min(row_centres) > 2 * LINE_TOLERANCE:
+                merged_rows = True  # a label from one printed line paired with numbers from another
             if pieces:
                 lines.append(_Line(pieces))
         if merged_rows:
@@ -276,10 +307,12 @@ def _table_lines(page: pymupdf.Page) -> list[_Line] | None:
             best, best_rows = lines, usable
     if best is None:
         return None
-    # Header lines above the table (titles, years) still come from the page's words.
+    # Lines above the table (titles, years) and below it (EPS rows a table finder left out) come from the page's
+    # words and share the table's columns.
     top = min(line.y0 for line in best)
-    header = [ln for ln in _word_lines(page) if ln.y1 < top - 1]
-    return header + best
+    bottom = max(line.y1 for line in best)
+    words = _word_lines(page)
+    return [ln for ln in words if ln.y1 < top - 1] + best + [ln for ln in words if ln.y0 > bottom + 1]
 
 
 def read_table(page: pymupdf.Page) -> ParsedTable:

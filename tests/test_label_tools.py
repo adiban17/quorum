@@ -170,3 +170,21 @@ def test_template_copied_unfilled_scores_nothing(dataset: Settings) -> None:
 @pytest.mark.parametrize("text", ["none", "NONE", "n/a", "-"])
 def test_not_present_pages(text: str) -> None:
     assert parse_pages(text) == []
+
+
+def test_two_rendered_mains_pick_the_one_matching_the_manifest(dataset: Settings) -> None:
+    """ADBE files its 10-K as HTML and as a PDF copy: both are main rows; the packet holds the HTML one."""
+    from extract_support import save_pdf
+    from quorum.simulator.files import read_jsonl, write_jsonl
+    from quorum.simulator.render import RENDER_FIELDS, RENDER_OPTIONAL, rendered_path
+
+    rows = read_jsonl(rendered_path(dataset), RENDER_FIELDS, RENDER_OPTIONAL)
+    original = next(r for r in rows if r["accession"] == A.accession)
+    copy_path = f"{A.accession}/002_10-K.pdf"
+    save_pdf(dataset.paths.pdf_dir / copy_path, [["garbled copy"]] * 5)
+    rows.append({**original, "sequence": 2, "pdf_path": copy_path, "page_count": 5})
+    write_jsonl(rendered_path(dataset), rows)
+
+    listing = next(item for item in list_tenks(dataset, "test") if item.doc.accession == A.accession)
+    assert listing.pdf_path == (dataset.paths.pdf_dir / A.accession / "001_10-K.pdf").resolve()
+    assert listing.pdf_pages == 9

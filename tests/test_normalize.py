@@ -199,3 +199,32 @@ def test_parse_long_date_none(text: str) -> None:
 )
 def test_normalize_label(label: str, expected: str) -> None:
     assert normalize_label(label) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Year Ended December 31 (Millions, except per share amounts)",  # AXP
+        "December 31 (Millions, except share data)",
+        "(millions, except per share amounts)",  # NEE
+        "(millions)",
+        "millions except per-share amounts",  # OXY
+        "Header\nmillions\nmore",
+        "(MILLIONS, EXCEPT PER SHARE DATA)",  # PFE
+        "Amounts in millions except per share amounts; fiscal years ended June 30",  # PG
+    ],
+)
+def test_find_multiplier_real_unit_lines(text: str) -> None:
+    assert find_multiplier(text) == Decimal(10**6)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Millions of customers rely on our products and services around the world every single day.",
+        "issued and outstanding 702 million shares as of December 31",
+        "we have (millions of) users",
+    ],
+)
+def test_find_multiplier_prose_is_not_units(text: str) -> None:
+    assert find_multiplier(text) is None

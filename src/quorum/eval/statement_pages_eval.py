@@ -25,10 +25,12 @@ from quorum.config import Settings
 from quorum.db.status import Statement
 from quorum.eval.dataset_stats import load_manifest
 from quorum.eval.tenk_docs import (
+    RenderedMain,
     TenkDoc,
     labels_path,
     list_tenks,
     rendered_main_pdfs,
+    rendered_pdf_for,
     reports_dir,
     template_path,
     tenk_documents,
@@ -130,9 +132,9 @@ def load_labels(path: Path) -> LabelFile:
     return result
 
 
-def page_basis_error(doc: TenkDoc, rendered: dict[str, Path]) -> str | None:
+def page_basis_error(doc: TenkDoc, rendered: dict[str, list[RenderedMain]]) -> str | None:
     """Why the labels' page basis cannot be trusted for this document, or None when the page counts agree."""
-    path = rendered.get(doc.accession)
+    path = rendered_pdf_for(doc, rendered)
     if path is None:
         return "no rendered main document in rendered.jsonl"
     if not path.is_file():

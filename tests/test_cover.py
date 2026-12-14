@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from extract_support import build_pdf, cover_page, text_page
-from quorum.extract.cover import company_name, extract_cover, form_type, period_end_text
+from quorum.extract.cover import (
+    company_name,
+    company_name_fallback,
+    extract_cover,
+    form_type,
+    period_end_text,
+)
 
 
 @pytest.mark.parametrize("text", ["FORM 10-K", "Form 10-K", "FORM  10-K\n", "FORM\n10-K", "FORM 10-K/A"])
@@ -59,3 +65,69 @@ def test_extract_cover_from_pdf() -> None:
 def test_extract_cover_only_reads_first_two_pages() -> None:
     pdf = build_pdf([text_page("a"), text_page("b"), cover_page()])
     assert extract_cover(pdf, 1, 3) == {"company_name": None, "form_type": None, "period_end": None}
+
+
+# --------------------------------------------------------------------------- real layouts (train-split tuning)
+
+
+def test_period_end_on_a_two_column_cover() -> None:  # JPM
+    text = "FORM 10-K\nFor the fiscal year ended\nCommission file\nDecember 31, 2025\nnumber 1-5805"
+    assert period_end_text(text) == "December 31, 2025"
+
+
+def test_period_end_with_non_breaking_spaces() -> None:  # PG
+    assert period_end_text("For the Fiscal Year Ended June\xa030, 2026") == "June 30, 2026"
+
+
+def test_period_end_too_far_away_is_not_taken() -> None:
+    text = "For the fiscal year ended " + "x " * 40 + "December 31, 2025"
+    assert period_end_text(text) is None
+
+
+def test_name_after_commission_file_without_registrant_line() -> None:  # PG, ABT
+    pg = "Commission File No. 1-434\nTHE PROCTER & GAMBLE COMPANY\nOne Procter & Gamble Plaza, Cincinnati, Ohio 45202"
+    assert company_name(pg) is None
+    assert company_name_fallback(pg) == "THE PROCTER & GAMBLE COMPANY"
+    abt = "Commission file number 1-2189\nAbbott Laboratories\nAn Illinois Corporation\n36-0698440"
+    assert company_name_fallback(abt) == "Abbott Laboratories"
+
+
+def test_state_of_incorporation_is_not_a_name() -> None:  # ABT
+    assert company_name_fallback("An Illinois Corporation\nAbbott Laboratories Inc.") == "Abbott Laboratories Inc."
+
+
+def test_registrant_label_then_value() -> None:  # BAC
+    text = (
+        "Commission file number:\n1-6523\nExact name of registrant as specified in its charter:\n"
+        "Bank of America Corporation\nState or other jurisdiction of incorporation or organization:\nDelaware"
+    )
+    assert company_name(text) == "Bank of America Corporation"
+
+
+def test_registrant_table_cover() -> None:  # NEE
+    text = (
+        "Commission\nFile\nNumber\nExact name of registrants as specified in their\n"
+        "charters, address of principal executive offices and\nregistrants' telephone number\nIRS Employer\n"
+        "Identification\nNumber\n1-8841\nNEXTERA ENERGY, INC.\n59-2449419"
+    )
+    assert company_name(text) == "NEXTERA ENERGY, INC."
+
+
+def test_name_with_cover_vocabulary_kept_when_it_has_a_suffix() -> None:
+    text = "Intercontinental Exchange, Inc.\n(Exact name of registrant as specified in its charter)"
+    assert company_name(text) == "Intercontinental Exchange, Inc."
+
+
+def test_fallback_name_has_weak_confidence() -> None:
+    page = [
+        "UNITED STATES SECURITIES AND EXCHANGE COMMISSION",
+        "Form 10-K",
+        "For the Fiscal Year Ended June 30, 2026",
+        "Commission File No. 1-434",
+        "THE PROCTER & GAMBLE COMPANY",
+    ]
+    found = extract_cover(build_pdf([page]), 1, 1)
+    assert found["company_name"] is not None
+    assert found["company_name"].raw_text == "THE PROCTER & GAMBLE COMPANY"
+    assert found["company_name"].confidence == 0.75
+    assert found["period_end"] is not None and found["period_end"].raw_text == "2026-06-30"

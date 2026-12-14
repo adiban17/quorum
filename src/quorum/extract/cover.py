@@ -7,12 +7,35 @@ import re
 import pymupdf
 
 from quorum.extract.normalize import LONG_DATE_PATTERN, parse_long_date
-from quorum.extract.schema import CONF_EXACT, ExtractedField
+from quorum.extract.schema import CONF_EXACT, CONF_WEAK, ExtractedField
 
 COVER_PAGES = 2
 FORM_RE = re.compile(r"FORM\s+10-K\b", re.IGNORECASE)
-PERIOD_RE = re.compile(rf"for\s+the\s+(?:fiscal\s+)?year\s+ended\s+({LONG_DATE_PATTERN})", re.IGNORECASE)
-REGISTRANT_RE = re.compile(r"exact\s+name\s+of\s+registrant", re.IGNORECASE)
+# Up to PERIOD_GAP characters may separate the phrase from its date: two-column covers interleave them
+# ("For the fiscal year ended Commission file December 31, 2025").
+PERIOD_GAP = 60
+PERIOD_RE = re.compile(
+    rf"for\s+the\s+(?:fiscal\s+)?year\s+ended\s+(?:.{{0,{PERIOD_GAP}}}?\b)?({LONG_DATE_PATTERN})", re.IGNORECASE
+)
+REGISTRANT_RE = re.compile(r"exact\s+name\s+of\s+registrants?", re.IGNORECASE)
+COMMISSION_FILE_RE = re.compile(r"commission\s+file", re.IGNORECASE)
+# Fallback when a cover has no usable registrant line: the first short line ending in a corporate suffix.
+COMPANY_SUFFIX_RE = re.compile(
+    r"(?:\b(?:inc|incorporated|corp|corporation|company|co|ltd|limited|plc|llc|l\.p|holdings|group|bancorp)"
+    r"|&\s*co)\.?$",
+    re.IGNORECASE,
+)
+# Cover vocabulary that is never part of a registrant's name (two-column covers put these next to the name).
+NOT_A_NAME_RE = re.compile(
+    r"\b(?:exchange|act|section|commission|registrants?|notes?|stock|securities|shares?|due|filer|report|number|"
+    r"file|identification|employer|telephone|address|incorporation|organization|jurisdiction|charters?|period|"
+    r"transition|annual|irs|offices?|mark)\b|\d{4}",
+    re.IGNORECASE,
+)
+ARTICLE_RE = re.compile(r"^an?\s", re.IGNORECASE)  # "An Illinois Corporation" is a state of incorporation
+MAX_NAME_CHARS = 80
+NAME_ABOVE_LINES = 4  # how far above the registrant line the name may sit
+NAME_BELOW_LINES = 10  # ... and below it (label-then-value and table layouts)
 
 
 def _collapse(text: str) -> str:
@@ -38,22 +61,59 @@ def period_end_text(text: str) -> str | None:
     return match.group(1) if match else None
 
 
+def plausible_name(line: str) -> str | None:
+    """The line as a registrant name, or None: some letters, at most MAX_NAME_CHARS, not "a/an ..." and no cover
+    vocabulary unless it ends in a corporate suffix."""
+    name = _collapse(line).rstrip(" ,;:")
+    if sum(c.isalpha() for c in name) < 2 or len(name) > MAX_NAME_CHARS or name.startswith("("):
+        return None
+    if ARTICLE_RE.search(name):
+        return None
+    if COMPANY_SUFFIX_RE.search(name):  # "Intercontinental Exchange, Inc." is a name despite "Exchange"
+        return name
+    return None if NOT_A_NAME_RE.search(name) else name
+
+
 def company_name(text: str) -> str | None:
-    """The nearest non-empty line above the line containing "Exact name of registrant"."""
+    """The registrant name next to "Exact name of registrant": the nearest plausible line above it (the classic
+    cover), the next plausible line below when the marker ends with ":" (label-then-value covers), else the first
+    plausible line below it (table covers)."""
     lines = text.splitlines()
     for index, line in enumerate(lines):
-        if REGISTRANT_RE.search(line):
-            for above in reversed(lines[:index]):
-                if above.strip():
-                    return _collapse(above)
-            return None
+        if not REGISTRANT_RE.search(line):
+            continue
+        below = lines[index + 1 : index + 1 + NAME_BELOW_LINES]
+        if line.strip().endswith(":"):
+            return next((n for n in map(plausible_name, below[:3]) if n), None)
+        above = reversed(lines[max(0, index - NAME_ABOVE_LINES) : index])
+        return next((n for n in map(plausible_name, above) if n), None) or next(
+            (n for n in map(plausible_name, below) if n), None
+        )
+    return None
+
+
+def company_name_fallback(text: str) -> str | None:
+    """Without a registrant line: the first plausible line right after "Commission file number" (within 3
+    lines), else the first plausible line ending in a corporate suffix (Inc., Corporation, Company, & Co., ...)."""
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if COMMISSION_FILE_RE.search(line):
+            name = next((n for n in map(plausible_name, lines[index + 1 : index + 4]) if n), None)
+            if name:
+                return name
+    for line in lines:
+        name = plausible_name(line)
+        if name and COMPANY_SUFFIX_RE.search(name):
+            return name
     return None
 
 
 def extract_cover(pdf: pymupdf.Document, first_page: int, last_page: int) -> dict[str, ExtractedField | None]:
-    """form_type, period_end (raw_text ISO) and company_name from the first two pages of the range."""
+    """form_type, period_end (raw_text ISO) and company_name from the first two pages of the range. company_name
+    comes from the line above "Exact name of registrant" (0.95), else from company_name_fallback (0.75)."""
     found: dict[str, ExtractedField | None] = {"company_name": None, "form_type": None, "period_end": None}
-    for page_no in range(first_page, min(first_page + COVER_PAGES - 1, last_page) + 1):
+    pages = range(first_page, min(first_page + COVER_PAGES - 1, last_page) + 1)
+    for page_no in pages:
         page = pdf[page_no - 1]
         text = page.get_text()
         if found["form_type"] is None and (form := form_type(text)) is not None:
@@ -79,4 +139,13 @@ def extract_cover(pdf: pymupdf.Document, first_page: int, last_page: int) -> dic
             found["company_name"] = ExtractedField(
                 name="company_name", raw_text=name, page_no=page_no, bbox=_bbox(page, name), confidence=CONF_EXACT
             )
+    if found["company_name"] is None:
+        for page_no in pages:
+            page = pdf[page_no - 1]
+            name = company_name_fallback(page.get_text())
+            if name is not None:
+                found["company_name"] = ExtractedField(
+                    name="company_name", raw_text=name, page_no=page_no, bbox=_bbox(page, name), confidence=CONF_WEAK
+                )
+                break
     return found

@@ -81,14 +81,37 @@ def template_path(settings: Settings) -> Path:
     return settings.paths.data_dir / "labels" / "statement_pages_template.csv"
 
 
-def rendered_main_pdfs(settings: Settings) -> dict[str, Path]:
-    """Accession -> the rendered main-document PDF (status ok), the file the labels are read from."""
+@dataclass(frozen=True)
+class RenderedMain:
+    sequence: int
+    path: Path
+    page_count: int | None
+
+
+def rendered_main_pdfs(settings: Settings) -> dict[str, list[RenderedMain]]:
+    """Accession -> its rendered main-document PDFs (status ok), by sequence. A filing can have two (ADBE files its
+    10-K both as HTML and as a PDF copy)."""
     rows: list[Row] = read_jsonl(rendered_path(settings), RENDER_FIELDS, RENDER_OPTIONAL)
-    return {
-        row["accession"]: settings.paths.pdf_dir / row["pdf_path"]
-        for row in rows
-        if row["is_main"] and row["status"] == STATUS_OK and row["pdf_path"]
-    }
+    out: dict[str, list[RenderedMain]] = {}
+    for row in rows:
+        if row["is_main"] and row["status"] == STATUS_OK and row["pdf_path"]:
+            sequence = row["sequence"] if isinstance(row["sequence"], int) else 0
+            page_count = row["page_count"] if isinstance(row["page_count"], int) else None
+            out.setdefault(row["accession"], []).append(
+                RenderedMain(sequence, settings.paths.pdf_dir / row["pdf_path"], page_count)
+            )
+    for mains in out.values():
+        mains.sort(key=lambda m: m.sequence)
+    return out
+
+
+def rendered_pdf_for(doc: TenkDoc, rendered: dict[str, list[RenderedMain]]) -> Path | None:
+    """The rendered PDF the document was cut from: the main row whose page count equals the manifest range, else
+    the lowest sequence; None when the accession has no ok main row."""
+    mains = rendered.get(doc.accession, [])
+    same_size = [m for m in mains if m.page_count == doc.page_count]
+    chosen = same_size[0] if same_size else (mains[0] if mains else None)
+    return chosen.path if chosen is not None else None
 
 
 def pdf_page_count(path: Path) -> int | None:
@@ -115,7 +138,7 @@ def list_tenks(settings: Settings, split: str) -> list[TenkListing]:
     rendered = rendered_main_pdfs(settings)
     listings = []
     for doc in tenk_documents(load_manifest(settings), split):
-        path = rendered.get(doc.accession)
+        path = rendered_pdf_for(doc, rendered)
         resolved = path.resolve() if path is not None else None
         listings.append(TenkListing(doc, resolved, pdf_page_count(resolved) if resolved is not None else None))
     return listings
