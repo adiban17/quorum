@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies and the package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      # No `playwright install chromium` here: tests marked @pytest.mark.browser are skipped by
+      # tests/conftest.py when Playwright's Chromium is not installed. Every other test is synthetic
+      # (tmp_path settings, no .env, no data/, no network).
+      - name: Lint
+        run: ruff check .
+
+      - name: Test
+        run: pytest -q -rs

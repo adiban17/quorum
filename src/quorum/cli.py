@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from quorum.cli_extract import add_extraction_commands
 from quorum.cli_pipeline import add_pipeline_commands
+from quorum.cli_results import add_results_commands
 from quorum.config import ConfigError, Settings, get_settings
 from quorum.db.models import Company, Packet, SecFiling, XbrlFact
 from quorum.db.session import get_engine, get_session, init_db
@@ -584,6 +585,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_extraction_commands(commands)
     add_pipeline_commands(commands)
+    add_results_commands(commands)
     return parser
 
 
