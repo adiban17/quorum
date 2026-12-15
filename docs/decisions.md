@@ -732,3 +732,16 @@
   packets_dir/sent_log.jsonl, so send-emails still skips packets it already sent.
 - SQLite concurrency: make_engine already sets journal_mode=WAL, busy_timeout=5000 and foreign_keys=ON on every
   connection (worker, CLI and the UI's engine), so Streamlit reads while the worker writes.
+- results-summary (quorum/cli_results.py, logger "quorum.cli", registered by cli.build_parser; --out, --db):
+  writes docs/results.md from whichever of reports/{split_ablation,split_eval,classify_cv,classify_eval,
+  extract_eval_train,extract_eval}.json exist (missing = "not run", bad JSON or an unexpected shape is shown as
+  such and never stops the page) and from the database opened read-only (mode=ro, a missing file is never
+  created): packet status counts, FAILED packets with stage and error, filing_status and field_check status
+  counts, assignments per analyst (names from analysts.csv) and queue with open counts. One section per stage,
+  out of fold (extraction: train, the tuning set) next to test. Its limitations list is the bullets of a
+  dedicated limitations section of docs/decisions.md if there is one, else every bullet holding one of
+  cli_results.LIMITATION_MARKERS (only the sentence when the marker is not in the bullet's first sentence), so
+  this bullet names no marker. Absolute project-root paths are shown relative. Exit 0 once written (2 for
+  ConfigError).
+- CI (.github/workflows/ci.yml): push and pull_request, ubuntu-latest, Python 3.12, requirements + pip install -e .,
+  ruff check . and pytest -q -rs. Chromium is not installed, so tests/conftest.py skips the browser-marked tests.
