@@ -470,7 +470,8 @@
 - Re-routing deletes the document's undecided assignments before counting load, then adds a new one even when
   a decided assignment exists; decided assignments are never touched. Flush only.
 - Phase order: Phase 5 Part B (statement-page finder, classify/page_classifier.py) is built together with Phase 6
-  (extraction) while Phase 5 Part A (document classifier) waits for Phase 4 (splitter). Extraction is 10-K only.
+  (extraction) while Phase 5 Part A (document classifier) waits for Phase 4 (splitter). Figures for 10-Ks only;
+  cover fields for 10-K, 10-Q and 8-K.
 - Statement-page labels: data/labels/statement_pages.csv (ticker, accession, statement, pages) holds hand labels
   for all 20 test-split 10-Ks (10 test companies x 2; not 40, since only 20 exist). pages are 1-based within the
   10-K main document ("45", "45;46" or "45-47"; "none", "n/a" or "-" = the statement is not in the document;
@@ -557,8 +558,10 @@
 - Confidence: 0.95 exact/prefix label in the period-year column; 0.75 fuzzy label, fallback column or (money
   fields) no units, or the unlabelled total-assets row; 0.70 an LLM answer that passed the verbatim check; None
   when not found. Cover fields found by their regex get 0.95; a company_name from the fallbacks gets 0.75.
-- Cover (first 2 pages of the range): form_type FORM\s+10-K\b (10-KT does not match) stored as "10-K";
-  period_end "for the (fiscal) year ended <Month D, YYYY>" stored as ISO in raw_text, the date allowed up to 60
+- Cover (first 2 pages of the range): form_type is the first FORM\s+(10-K|10-Q|8-K)\b, stored as "10-K", "10-Q"
+  or "8-K" (10-KT / 10-QT do not match; "/A" amendments do); period_end by the document's classified form: 10-K
+  "for the (fiscal) year ended <Month D, YYYY>", 10-Q "for the (fiscal) quarterly period / quarter ended <date>",
+  8-K none (its cover has a report date, not a period); stored as ISO in raw_text, the date allowed up to 60
   characters after the phrase (two-column covers interleave "Commission file" between them, JPM).
   company_name (0.95) next to "Exact name of registrant(s)": the nearest plausible line within 4 above (classic
   cover), the next plausible line below when the marker ends with ":" (BAC), else the first plausible line within
@@ -575,8 +578,17 @@
   document's statement_pages and its rules/llm extractions, then writes statement pages and one extraction row
   per field (9). Fields with a method=human row get no new row, so the correction stays the newest. Fields not
   found are stored with value/raw_text/page_no/confidence NULL (method rules). page_no is stored 1-based within
-  the document (packet page - start_page + 1), matching documents.path and the Verification page. Non-10-K
-  documents return None after their old rows are removed. Flush only; Phase 8 wires it into the orchestrator.
+  the document (packet page - start_page + 1), matching documents.path and the Verification page. 10-Q and 8-K
+  documents get the same treatment for the three cover fields only (extract_cover_fields, the first 2 pages of
+  the range): old rules/llm rows and statement pages deleted, human rows win, one row per cover field, no
+  statement pages and no figure rows; the result has cover_only set. Every other document (exhibits, OTHER,
+  NULL) returns None after its old rows are removed. Flush only; Phase 8 wires it into the orchestrator.
+- 10-Q / 8-K cover fields (fix, 2026-12-15): the entity-only reconciliation of 10-Q / 8-K reads company_name from
+  extractions, but extraction ran on 10-Ks only, so every 10-Q and 8-K was UNMATCHED ("no company_name
+  extracted", NOT_APPLICABLE) and went to review; in the 2026-12-15 end-to-end run all 4 NOT_APPLICABLE
+  reconciliations were such 10-Qs (MCD x2, NKE, BMY). Checked on train-split main documents only (rendered.jsonl,
+  no test document, no eval run): the 61 train 10-Ks keep the same form_type; covers give a company_name for
+  60/62 10-Qs (the 2 misses are ADBE's unreadable PDF copies) and 30/30 8-Ks, period_end for 60/62 10-Qs.
 - Evals: the 10-Ks are the true documents cut from the FULL packets by the manifest, each accession once (its
   first FULL packet by packet_id). eval-statement-pages is test-only and writes reports/statement_pages_eval.json
   (first-page and exact page-set accuracy per statement). Before scoring, the manifest range length must equal
@@ -689,9 +701,9 @@
   committed as it is (StageRecorded). Heartbeats: packet_id NULL, stage "worker", status heartbeat, the round
   summary as message, one per worker round.
 - Stage coverage: extract, reconcile and route run on every document of the packet; the document stages decide
-  (extract_document only extracts 10-Ks and clears stale machine rows of the rest; reconcile_document gives 10-K a
-  full reconciliation, 10-Q / 8-K an entity-only one, others none; route_document routes only reconciled
-  documents). Exhibits therefore end with no reconciliation and no assignment; an unmatched 8-K goes to review.
+  (extract_document extracts 10-Ks in full and 10-Q / 8-K covers, and clears stale machine rows of the rest;
+  reconcile_document gives 10-K a full reconciliation, 10-Q / 8-K an entity-only one, others none;
+  route_document routes only reconciled documents). Exhibits therefore end with no reconciliation and no assignment; an unmatched 8-K goes to review.
 - Models: load_models(settings) = get_splitter (rules with a WARNING when the model is missing), load_classifier
   and quorum.llm.provider.get_provider, loaded once per run and only when a packet is pending. A missing or
   unusable classifier is a ConfigError (run train-classifier) raised before any packet is touched, never a FAILED

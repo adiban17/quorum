@@ -1,24 +1,39 @@
-"""quorum.extract.stage.extract_document: rows in reconcile's input contract, re-runs and human corrections."""
+"""quorum.extract.stage.extract_document: rows in reconcile's input contract, re-runs and human corrections;
+10-Q / 8-K documents get their cover fields only."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from extract_support import add_acme, filler_page, packet_document, save_pdf, tenk_pages
+from extract_support import (
+    CIK,
+    PageSpec,
+    add_acme,
+    eightk_cover_page,
+    filler_page,
+    packet_document,
+    save_pdf,
+    tenk_pages,
+    tenq_cover_page,
+    text_page,
+)
 from quorum.config import Settings
 from quorum.db.models import Document, Extraction, StatementPage
-from quorum.db.status import ExtractionMethod, FieldCheckStatus, FilingStatus, Statement
-from quorum.extract.schema import ALL_FIELDS
+from quorum.db.status import EntityStatus, ExtractionMethod, FieldCheckStatus, FilingStatus, Statement
+from quorum.extract.schema import ALL_FIELDS, COVER_FIELDS
 from quorum.extract.stage import extract_document
 from quorum.paths import to_data_rel
 from quorum.reconcile.entity import clear_name_cache
 from quorum.reconcile.stage import latest_extractions, reconcile_document
-from reconcile_support import add_document, add_extraction
+from reconcile_support import add_document, add_extraction, add_filing
+
+TENQ_ACCESSION = "0000320193-24-000081"
 
 
 @pytest.fixture(autouse=True)
@@ -123,3 +138,88 @@ def test_not_a_10k_clears_rows_and_returns_none(db: Session, sec_settings: Setti
 def test_unknown_document_raises(db_session: Session, sec_settings: Settings) -> None:
     with pytest.raises(LookupError):
         extract_document(db_session, 999, sec_settings)
+
+
+# --------------------------------------------------------------------------- 10-Q / 8-K: cover fields only
+
+
+def _cover_document(db: Session, settings: Settings, doc_type: str, pages: list[PageSpec]) -> Document:
+    """A doc_type document on packet pages 2.. (page 1 is filler), so page_no must come back document-relative."""
+    all_pages = [filler_page(), *pages]
+    path = save_pdf(Path(settings.paths.data_dir) / "inbox" / doc_type / "1_scan.pdf", all_pages)
+    document = add_document(db, doc_type)
+    document.packet.path = to_data_rel(path, settings)
+    document.packet.page_count = len(all_pages)
+    document.start_page, document.end_page = 2, len(all_pages)
+    db.flush()
+    return document
+
+
+def _statement_page_count(db: Session, document: Document) -> int:
+    return db.scalar(select(func.count(StatementPage.id)).where(StatementPage.document_id == document.id)) or 0
+
+
+def test_10q_gets_cover_rows_only(db: Session, sec_settings: Settings) -> None:
+    pages = [tenq_cover_page("Acme Corporation", "June 29, 2024"), *tenk_pages()[4:8]]  # statements inside
+    document = _cover_document(db, sec_settings, "10-Q", pages)
+    result = extract_document(db, document.id, sec_settings)
+
+    assert result is not None and result.cover_only and result.statements == {}
+    assert result.found() == list(COVER_FIELDS)
+    rows = _extractions(db, document)
+    assert sorted(e.field for e in rows) == sorted(COVER_FIELDS)  # no figures, not even NULL rows
+    latest = latest_extractions(db, document.id)
+    assert latest["company_name"].raw_text == "Acme Corporation" and latest["company_name"].confidence == 0.95
+    assert latest["form_type"].raw_text == "10-Q"
+    assert latest["period_end"].raw_text == "2024-06-29"
+    assert latest["company_name"].page_no == 1  # document page, not packet page 2
+    assert all(e.method == ExtractionMethod.RULES for e in rows)
+    assert _statement_page_count(db, document) == 0
+
+
+def test_8k_gets_company_and_form_but_no_period(db: Session, sec_settings: Settings) -> None:
+    document = _cover_document(db, sec_settings, "8-K", [eightk_cover_page("Acme Corporation"), text_page("Item")])
+    result = extract_document(db, document.id, sec_settings)
+    assert result is not None and result.cover_only
+    latest = latest_extractions(db, document.id)
+    assert set(latest) == set(COVER_FIELDS)
+    assert latest["company_name"].raw_text == "Acme Corporation"
+    assert latest["form_type"].raw_text == "8-K"
+    assert latest["period_end"].raw_text is None and latest["period_end"].page_no is None
+
+
+def test_cover_rerun_replaces_rows_and_human_wins(db: Session, sec_settings: Settings) -> None:
+    document = _cover_document(db, sec_settings, "10-Q", [tenq_cover_page("Acme Corporation")])
+    extract_document(db, document.id, sec_settings)
+    add_extraction(db, document, "company_name", raw_text="Acme Corp (fixed)", method=ExtractionMethod.HUMAN)
+    extract_document(db, document.id, sec_settings)
+
+    rows = _extractions(db, document)
+    assert sorted(e.field for e in rows) == sorted(COVER_FIELDS)  # replaced, not duplicated
+    assert [e.method for e in rows if e.field == "company_name"] == [ExtractionMethod.HUMAN]
+    assert latest_extractions(db, document.id)["company_name"].raw_text == "Acme Corp (fixed)"
+
+
+def test_10k_turned_10q_loses_its_figures_and_statement_pages(db: Session, sec_settings: Settings) -> None:
+    document = packet_document(db, sec_settings)
+    extract_document(db, document.id, sec_settings)
+    document.doc_type = "10-Q"
+    db.flush()
+    result = extract_document(db, document.id, sec_settings)
+    assert result is not None and result.cover_only
+    assert sorted(e.field for e in _extractions(db, document)) == sorted(COVER_FIELDS)
+    assert _statement_page_count(db, document) == 0
+
+
+def test_10q_cover_reconciles_with_the_entity_matched(db: Session, sec_settings: Settings) -> None:
+    add_filing(db, TENQ_ACCESSION, CIK, "10-Q", date(2024, 6, 29), date(2024, 8, 2))
+    document = _cover_document(db, sec_settings, "10-Q", [tenq_cover_page("Acme Corporation", "June 29, 2024")])
+    unextracted = reconcile_document(db, document.id, sec_settings)
+    assert unextracted is not None and unextracted.entity_status == EntityStatus.UNMATCHED  # before: no name
+
+    extract_document(db, document.id, sec_settings)
+    reconciliation = reconcile_document(db, document.id, sec_settings)
+    assert reconciliation is not None
+    assert reconciliation.entity_status == EntityStatus.MATCHED and reconciliation.matched_cik == CIK
+    assert reconciliation.matched_accession == TENQ_ACCESSION
+    assert reconciliation.filing_status == FilingStatus.NOT_APPLICABLE and reconciliation.field_checks == []

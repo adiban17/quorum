@@ -1,4 +1,4 @@
-"""Extract cover-page fields of a 10-K: form type, fiscal period end and company name."""
+"""Extract cover-page fields of a 10-K, 10-Q or 8-K: form type, period end and company name."""
 
 from __future__ import annotations
 
@@ -10,13 +10,22 @@ from quorum.extract.normalize import LONG_DATE_PATTERN, parse_long_date
 from quorum.extract.schema import CONF_EXACT, CONF_WEAK, ExtractedField
 
 COVER_PAGES = 2
-FORM_RE = re.compile(r"FORM\s+10-K\b", re.IGNORECASE)
+TENK = "10-K"
+# FORM 10-K, 10-Q or 8-K; the trailing \b rejects transition reports (10-KT, 10-QT), "/A" amendments still count.
+FORM_RE = re.compile(r"FORM\s+(10-K|10-Q|8-K)\b", re.IGNORECASE)
 # Up to PERIOD_GAP characters may separate the phrase from its date: two-column covers interleave them
 # ("For the fiscal year ended Commission file December 31, 2025").
 PERIOD_GAP = 60
 PERIOD_RE = re.compile(
     rf"for\s+the\s+(?:fiscal\s+)?year\s+ended\s+(?:.{{0,{PERIOD_GAP}}}?\b)?({LONG_DATE_PATTERN})", re.IGNORECASE
 )
+QUARTER_PERIOD_RE = re.compile(
+    rf"for\s+the\s+(?:fiscal\s+)?(?:quarterly\s+period|quarter)\s+ended\s+(?:.{{0,{PERIOD_GAP}}}?\b)?"
+    rf"({LONG_DATE_PATTERN})",
+    re.IGNORECASE,
+)
+# The period phrase each form's cover prints; an 8-K cover has a report date, not a period, so it has none.
+PERIOD_PATTERNS: dict[str, re.Pattern[str]] = {TENK: PERIOD_RE, "10-Q": QUARTER_PERIOD_RE}
 REGISTRANT_RE = re.compile(r"exact\s+name\s+of\s+registrants?", re.IGNORECASE)
 COMMISSION_FILE_RE = re.compile(r"commission\s+file", re.IGNORECASE)
 # Fallback when a cover has no usable registrant line: the first short line ending in a corporate suffix.
@@ -51,13 +60,16 @@ def _bbox(page: pymupdf.Page, needle: str) -> list[float] | None:
 
 
 def form_type(text: str) -> str | None:
-    """ "10-K" when the text says FORM 10-K (not 10-KT), else None."""
-    return "10-K" if FORM_RE.search(_collapse(text)) else None
+    """ "10-K", "10-Q" or "8-K" from the first FORM 10-K / 10-Q / 8-K in the text (not 10-KT / 10-QT), else None."""
+    match = FORM_RE.search(_collapse(text))
+    return match.group(1).upper() if match else None
 
 
-def period_end_text(text: str) -> str | None:
-    """The printed date after "for the (fiscal) year ended", else None."""
-    match = PERIOD_RE.search(_collapse(text))
+def period_end_text(text: str, form: str = TENK) -> str | None:
+    """The printed date after the form's period phrase: "for the (fiscal) year ended" (10-K), "for the (fiscal)
+    quarterly period / quarter ended" (10-Q). None when absent, and always for a form without one (8-K)."""
+    pattern = PERIOD_PATTERNS.get(form)
+    match = pattern.search(_collapse(text)) if pattern is not None else None
     return match.group(1) if match else None
 
 
@@ -108,9 +120,12 @@ def company_name_fallback(text: str) -> str | None:
     return None
 
 
-def extract_cover(pdf: pymupdf.Document, first_page: int, last_page: int) -> dict[str, ExtractedField | None]:
-    """form_type, period_end (raw_text ISO) and company_name from the first two pages of the range. company_name
-    comes from the line above "Exact name of registrant" (0.95), else from company_name_fallback (0.75)."""
+def extract_cover(
+    pdf: pymupdf.Document, first_page: int, last_page: int, form: str = TENK
+) -> dict[str, ExtractedField | None]:
+    """form_type, period_end (raw_text ISO) and company_name from the first two pages of the range. form is the
+    document's classified form and picks the period phrase (period_end_text). company_name comes from the line
+    above "Exact name of registrant" (0.95), else from company_name_fallback (0.75)."""
     found: dict[str, ExtractedField | None] = {"company_name": None, "form_type": None, "period_end": None}
     pages = range(first_page, min(first_page + COVER_PAGES - 1, last_page) + 1)
     for page_no in pages:
@@ -125,7 +140,7 @@ def extract_cover(pdf: pymupdf.Document, first_page: int, last_page: int) -> dic
                 bbox=_bbox(page, match.group(0)) if match else None,
                 confidence=CONF_EXACT,
             )
-        if found["period_end"] is None and (printed := period_end_text(text)) is not None:
+        if found["period_end"] is None and (printed := period_end_text(text, form)) is not None:
             parsed = parse_long_date(printed)
             if parsed is not None:
                 found["period_end"] = ExtractedField(

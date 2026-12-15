@@ -25,7 +25,6 @@ from quorum.config import ConfigError, Settings
 from quorum.db.models import Assignment, Document, Packet, PipelineEvent
 from quorum.db.status import EventStatus, PacketStatus, Queue
 from quorum.extract.llm import JsonLlm
-from quorum.extract.schema import ALL_FIELDS
 from quorum.extract.stage import extract_document
 from quorum.llm.provider import get_provider
 from quorum.paths import resolve_data_path, to_data_rel
@@ -208,17 +207,20 @@ def classify_packet(session: Session, packet: Packet, settings: Settings, models
 
 
 def extract_packet(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:
-    """extract_document on every document: 10-Ks are extracted, the others only lose stale machine rows."""
-    tenks = 0
-    found: list[str] = []
+    """extract_document on every document: 10-Ks are extracted in full, 10-Q / 8-K covers only, the others only
+    lose stale machine rows."""
+    full: list[str] = []
+    covers: list[str] = []
     for document_id in _document_ids(session, packet.id):
         result = extract_document(session, document_id, settings, models.provider)
         if result is not None:
-            tenks += 1
-            found.append(f"{len(result.found())}/{len(ALL_FIELDS)}")
-    if not tenks:
-        return "no 10-K documents"
-    return f"{tenks} 10-K: " + ", ".join(f"{part} fields" for part in found)
+            (covers if result.cover_only else full).append(f"{len(result.found())}/{len(result.field_names())}")
+    parts = []
+    if full:
+        parts.append(f"{len(full)} 10-K: " + ", ".join(f"{part} fields" for part in full))
+    if covers:
+        parts.append(f"{len(covers)} 10-Q/8-K cover: " + ", ".join(f"{part} fields" for part in covers))
+    return "; ".join(parts) or "no 10-K, 10-Q or 8-K documents"
 
 
 def reconcile_packet(session: Session, packet: Packet, settings: Settings, models: PipelineModels) -> str:

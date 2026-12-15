@@ -16,8 +16,10 @@ from sqlalchemy import select
 from demo_support import app_import
 from pipeline_support import (
     CORRUPT_PDF,
+    TENQ_ACCESSION,
     KeywordClassifier,
     Project,
+    add_tenq,
     events,
     make_project,
     packets,
@@ -29,7 +31,7 @@ from quorum import cli, cli_pipeline
 from quorum.config import ConfigError
 from quorum.db.models import Assignment, Company, Document, Extraction, SecFiling, XbrlFact
 from quorum.db.session import get_session
-from quorum.db.status import EventStatus, ExtractionMethod, FilingStatus, PacketStatus, Queue
+from quorum.db.status import EntityStatus, EventStatus, ExtractionMethod, FilingStatus, PacketStatus, Queue
 from quorum.ingest.run import run_ingest
 from quorum.ingest.sources import EmlFolderSource
 from quorum.paths import resolve_data_path
@@ -134,6 +136,27 @@ def test_round_end_to_end(project: Project) -> None:
     assert (project.settings.project_root / "reports" / "extractions.xlsx").is_file()
     outbox = project.settings.paths.eml_outbox_dir
     assert list(outbox.glob("*.eml")) == [] and len(list((outbox / "done").glob("*.eml"))) == 3
+
+
+def test_10q_packet_reconciles_with_the_entity_matched(project: Project) -> None:
+    add_tenq(project)
+    result = run_round(project.settings, project.engine, "eml", stub_models())
+
+    assert result.ok and [o.status for o in result.outcomes] == [PacketStatus.ROUTED] * 4
+    [tenq] = _documents(project, 4)
+    assert (tenq.doc_type, tenq.start_page, tenq.end_page) == ("10-Q", 1, 2)
+    extract_events = [e for e in events(project.engine, 4) if e.stage == "extract"]
+    assert [e.message for e in extract_events] == ["1 10-Q/8-K cover: 3/3 fields"]
+    with get_session(project.engine) as session:
+        latest = latest_extractions(session, tenq.id)
+        assert set(latest) == {"company_name", "form_type", "period_end"}  # cover only, no figures
+        assert (latest["company_name"].raw_text, latest["period_end"].raw_text) == ("ACME CORPORATION", "2024-06-29")
+        recon = session.get(Document, tenq.id).reconciliation
+        assert recon.entity_status == EntityStatus.MATCHED  # was UNMATCHED: no company_name for a 10-Q
+        assert recon.filing_status == FilingStatus.NOT_APPLICABLE and recon.field_checks == []
+        assert recon.matched_accession == TENQ_ACCESSION
+    [assignment] = _assignments(project, tenq.id)
+    assert assignment.queue == Queue.AUTO_CLEARED and assignment.analyst_id in {"an01", "an02"}
 
 
 def test_corrupt_pdf_at_ingest_fails_and_others_finish(tmp_path: Path) -> None:
