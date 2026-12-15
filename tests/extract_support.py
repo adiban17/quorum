@@ -120,6 +120,37 @@ def cover_page(name: str = "ACME CORPORATION", period: str = "September 28, 2024
     ]
 
 
+def tenq_cover_page(name: str = "ACME CORPORATION", period: str = "June 29, 2024") -> PageSpec:
+    return [
+        "UNITED STATES",
+        "SECURITIES AND EXCHANGE COMMISSION",
+        "Washington, D.C. 20549",
+        "FORM 10-Q",
+        "QUARTERLY REPORT PURSUANT TO SECTION 13 OR 15(d) OF THE SECURITIES EXCHANGE ACT OF 1934",
+        f"For the quarterly period ended {period}",
+        "Commission File Number: 001-36743",
+        "",
+        name,
+        "(Exact name of registrant as specified in its charter)",
+        "California 94-2404110",
+    ]
+
+
+def eightk_cover_page(name: str = "ACME CORPORATION", reported: str = "October 31, 2024") -> PageSpec:
+    return [
+        "UNITED STATES",
+        "SECURITIES AND EXCHANGE COMMISSION",
+        "Washington, D.C. 20549",
+        "FORM 8-K",
+        "CURRENT REPORT",
+        "Pursuant to Section 13 or 15(d) of the Securities Exchange Act of 1934",
+        f"Date of Report (Date of earliest event reported): {reported}",
+        name,
+        "(Exact name of registrant as specified in its charter)",
+        "California 001-36743 94-2404110",
+    ]
+
+
 def toc_page() -> PageSpec:
     return [
         "TABLE OF CONTENTS",

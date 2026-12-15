@@ -1,10 +1,10 @@
-"""quorum.extract.cover: FORM 10-K, fiscal year end and the registrant name above "Exact name of registrant"."""
+"""quorum.extract.cover: FORM 10-K / 10-Q / 8-K, period end and the registrant name near "Exact name of registrant"."""
 
 from __future__ import annotations
 
 import pytest
 
-from extract_support import build_pdf, cover_page, text_page
+from extract_support import build_pdf, cover_page, eightk_cover_page, tenq_cover_page, text_page
 from quorum.extract.cover import (
     company_name,
     company_name_fallback,
@@ -19,7 +19,19 @@ def test_form_type_found(text: str) -> None:
     assert form_type(text) == "10-K"
 
 
-@pytest.mark.parametrize("text", ["FORM 10-KT", "FORM 10-Q", "10-K", "FORM 8-K", ""])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("FORM 10-Q", "10-Q"), ("Form 10-Q/A", "10-Q"), ("FORM\n8-K", "8-K"), ("form 8-K/A", "8-K")],
+)
+def test_form_type_10q_and_8k(text: str, expected: str) -> None:
+    assert form_type(text) == expected
+
+
+def test_form_type_takes_the_first_form() -> None:
+    assert form_type("FORM 10-Q\n... see our Annual Report on Form 10-K") == "10-Q"
+
+
+@pytest.mark.parametrize("text", ["FORM 10-KT", "FORM 10-QT", "10-K", "10-Q", "8-K", "FORM 18-K", "FORM 6-K", ""])
 def test_form_type_not_found(text: str) -> None:
     assert form_type(text) is None
 
@@ -42,6 +54,25 @@ def test_period_end_text_none(text: str) -> None:
     assert period_end_text(text) is None
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("For the quarterly period ended June 29, 2024", "June 29, 2024"),
+        ("FOR THE QUARTERLY PERIOD ENDED\nSEPTEMBER 30, 2026", "SEPTEMBER 30, 2026"),
+        ("For the fiscal quarter ended March 31, 2025", "March 31, 2025"),
+        ("For the quarterly period ended\nCommission file\nJune 30, 2026", "June 30, 2026"),
+    ],
+)
+def test_period_end_text_10q(text: str, expected: str) -> None:
+    assert period_end_text(text, "10-Q") == expected
+
+
+def test_period_phrase_belongs_to_the_form() -> None:
+    assert period_end_text("For the fiscal year ended December 31, 2024", "10-Q") is None
+    assert period_end_text("For the quarterly period ended June 29, 2024", "10-K") is None
+    assert period_end_text("For the fiscal year ended December 31, 2024", "8-K") is None  # 8-K covers have none
+
+
 def test_company_name_is_line_above_exact_name() -> None:
     text = "Commission File Number: 001-36743\n\n  Apple   Inc.  \n(Exact name of registrant as specified in its charter)\n"
     assert company_name(text) == "Apple Inc."
@@ -60,6 +91,22 @@ def test_extract_cover_from_pdf() -> None:
     assert found["period_end"] is not None and found["period_end"].raw_text == "2024-12-31"
     assert found["company_name"] is not None and found["company_name"].raw_text == "ACME CORPORATION"
     assert found["company_name"].bbox is not None and found["company_name"].confidence == 0.95
+
+
+def test_extract_cover_of_a_10q() -> None:
+    found = extract_cover(build_pdf([tenq_cover_page("Acme Corporation", "June 29, 2024")]), 1, 1, "10-Q")
+    assert found["form_type"] is not None and found["form_type"].raw_text == "10-Q"
+    assert found["period_end"] is not None and found["period_end"].raw_text == "2024-06-29"
+    assert found["company_name"] is not None and found["company_name"].raw_text == "Acme Corporation"
+    assert found["company_name"].confidence == 0.95 and found["company_name"].bbox is not None
+
+
+def test_extract_cover_of_an_8k() -> None:
+    found = extract_cover(build_pdf([eightk_cover_page("Acme Corporation")]), 1, 1, "8-K")
+    assert found["form_type"] is not None and found["form_type"].raw_text == "8-K"
+    assert found["period_end"] is None  # the report date is not a period end
+    assert found["company_name"] is not None and found["company_name"].raw_text == "Acme Corporation"
+    assert found["company_name"].confidence == 0.95
 
 
 def test_extract_cover_only_reads_first_two_pages() -> None:

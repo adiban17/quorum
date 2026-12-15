@@ -8,13 +8,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
 from conftest import make_eml
-from extract_support import PageSpec, add_acme, build_pdf, tenk_pages
+from extract_support import CIK, PageSpec, add_acme, build_pdf, tenk_pages, tenq_cover_page, text_page
 from quorum.config import PROJECT_ROOT, Settings
 from quorum.db.models import Base, Packet, PipelineEvent
 from quorum.db.session import get_session, init_db, make_engine
@@ -22,6 +23,9 @@ from quorum.db.status import EventStatus
 from quorum.pipeline.stages import PipelineModels
 from quorum.split.base import Splitter
 from quorum.split.rules import RulesSplitter
+
+TENQ_ACCESSION = "0000320193-24-000081"
+TENQ_REPORT_DATE = date(2024, 6, 29)
 
 
 def make_settings(root: Path) -> Settings:
@@ -69,6 +73,8 @@ class KeywordClassifier:
             return "EX-31", 0.9
         if "FORM 10-K" in upper:
             return "10-K", 0.95
+        if "FORM 10-Q" in upper:
+            return "10-Q", 0.95
         if "FORM 8-K" in upper:
             return "8-K", 0.9
         return "OTHER", 0.5
@@ -115,6 +121,25 @@ def eight_k_pages() -> list[PageSpec]:
             "On October 31, 2024 the registrant issued a press release announcing its results.",
         ]
     ]
+
+
+def tenq_pages() -> list[PageSpec]:
+    """Acme's 10-Q for the quarter ended TENQ_REPORT_DATE: its cover and one page of text."""
+    return [
+        tenq_cover_page("ACME CORPORATION", "June 29, 2024"),
+        text_page("PART I - FINANCIAL INFORMATION", "Item 1. Financial Statements (unaudited)"),
+    ]
+
+
+def add_tenq(project: Project) -> None:
+    """Acme's 10-Q filing in sec_filings and a fourth .eml (04.eml) carrying the 10-Q packet."""
+    from reconcile_support import add_filing
+
+    with get_session(project.engine) as session:
+        add_filing(session, TENQ_ACCESSION, CIK, "10-Q", TENQ_REPORT_DATE, date(2024, 8, 2))
+    raw = make_eml([("Q2 pack.pdf", pdf_of(tenq_pages()), "application/pdf")], message_id="<pkt-10q@test.example>",
+                   subject="Quarterly filing")
+    (project.settings.paths.eml_outbox_dir / "04.eml").write_bytes(raw)
 
 
 def pdf_of(pages: Sequence[PageSpec]) -> bytes:

@@ -65,13 +65,19 @@ class StatementHit:
 
 @dataclass
 class DocumentExtraction:
-    """Everything extracted from one 10-K page range. Page numbers are 1-based in the PDF that was read."""
+    """Everything extracted from one page range: a 10-K's cover fields, statements and figures, or (cover_only) a
+    10-Q's or 8-K's cover fields alone. Page numbers are 1-based in the PDF that was read."""
 
     first_page: int
     last_page: int
     statements: dict[Statement, StatementHit] = field(default_factory=dict)
     fields: dict[str, ExtractedField | None] = field(default_factory=dict)
     ex13: bool = False  # the statements look incorporated from an EX-13 exhibit (not handled in v1)
+    cover_only: bool = False  # a 10-Q / 8-K: only COVER_FIELDS were looked for
+
+    def field_names(self) -> tuple[str, ...]:
+        """The fields this extraction looked for (and the stage writes rows for)."""
+        return COVER_FIELDS if self.cover_only else ALL_FIELDS
 
     def found(self) -> list[str]:
-        return [name for name in ALL_FIELDS if self.fields.get(name) is not None]
+        return [name for name in self.field_names() if self.fields.get(name) is not None]
