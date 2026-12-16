@@ -1,6 +1,6 @@
 # Quorum results
 
-Generated 2026-12-15T07:30:56+00:00 by `python -m quorum.cli results-summary` from the evaluation reports and the pipeline database. Out-of-fold numbers chose every model, variant and threshold; test numbers come from one run after that and changed nothing. Do not edit by hand: re-run the command.
+Generated 2026-12-15T08:00:49+00:00 by `python -m quorum.cli results-summary` from the evaluation reports and the pipeline database. Out-of-fold numbers chose every model, variant and threshold; test numbers come from one run after that and changed nothing. Do not edit by hand: re-run the command.
 
 ## Headline
 
@@ -182,7 +182,7 @@ Cover fields:
 
 Database: `data/quorum.db` (opened read-only).
 
-Packets by status (15 in all):
+Packets by status (6 in all):
 
 | status | packets |
 | --- | --- |
@@ -191,23 +191,21 @@ Packets by status (15 in all):
 | CLASSIFIED | 0 |
 | EXTRACTED | 0 |
 | RECONCILED | 0 |
-| ROUTED | 14 |
-| FAILED | 1 |
+| ROUTED | 6 |
+| FAILED | 0 |
 
 FAILED packets:
 
-| packet | attachment | stage | error |
-| --- | --- | --- | --- |
-| 10 | filings_batch_919.pdf | ingest | PDF has 446 pages, over the limit of max_pdf_pages=400 |
+None.
 
 Reconciliations by filing_status:
 
 | filing_status | documents |
 | --- | --- |
-| VERIFIED | 0 |
-| PARTIAL | 3 |
-| MISMATCH | 0 |
-| UNMATCHED_ENTITY | 1 |
+| VERIFIED | 1 |
+| PARTIAL | 1 |
+| MISMATCH | 1 |
+| UNMATCHED_ENTITY | 0 |
 | NEEDS_REVIEW | 0 |
 | NOT_APPLICABLE | 4 |
 
@@ -215,21 +213,23 @@ Field checks by status:
 
 | status | field checks |
 | --- | --- |
-| MATCH | 6 |
-| MISMATCH | 0 |
+| MATCH | 11 |
+| MISMATCH | 1 |
 | NOT_IN_SEC | 0 |
-| NOT_EXTRACTED | 12 |
+| NOT_EXTRACTED | 6 |
 
 Assignments by analyst and queue (open = no decision yet):
 
 | analyst | id | queue | assignments | open |
 | --- | --- | --- | --- | --- |
-| Grace Whitfield | an07 | review | 1 | 1 |
-| Omar Haddad | an08 | review | 1 | 1 |
+| Hana Sato | an03 | auto_cleared | 1 | 1 |
+| Hana Sato | an03 | review | 1 | 1 |
+| Tomas Lindqvist | an04 | auto_cleared | 1 | 1 |
+| Amara Nwosu | an05 | review | 1 | 1 |
 | Elena Varga | an09 | review | 1 | 1 |
-| Sofia Marin | an11 | review | 5 | 5 |
+| Sofia Marin | an11 | review | 2 | 2 |
 
-Per queue: auto_cleared 0, review 8.
+Per queue: auto_cleared 2, review 5.
 
 ## Known limitations
 
